@@ -1,9 +1,9 @@
-import {rankSearch, telegramQuery, flipLayout} from "./search.js?v=36";
-import {createAppearance} from "./appearance.js?v=36";
-import {API_BASE, PLAYER_USER_ID, checkPlayerAccess, fetchPlayerAudio, playerHeaders} from "./player-access.js?v=36";
-import {appendWaveBatch, discoveryContext, waveProgress, waveRecentKey, WAVE_MIN_TRACKS, WAVE_BATCH_SIZE, buildPersonalizedBatch, recordWaveCompletion, replaceWaveTail, shuffleUpcoming as shuffleQueue} from "./wave-engine.js?v=36";
-import {makeVisualizer} from "./visualizer.js?v=36";
-import {mergeLibrary, decodeHandoff, createLibraryStore} from "./library-storage.js?v=36";
+import {rankSearch, telegramQuery, flipLayout} from "./search.js?v=37";
+import {createAppearance} from "./appearance.js?v=37";
+import {API_BASE, PLAYER_USER_ID, checkPlayerAccess, fetchPlayerAudio, playerHeaders} from "./player-access.js?v=37";
+import {appendWaveBatch, discoveryContext, waveProgress, waveRecentKey, WAVE_MIN_TRACKS, WAVE_BATCH_SIZE, buildPersonalizedBatch, recordWaveCompletion, replaceWaveTail, shuffleUpcoming as shuffleQueue} from "./wave-engine.js?v=37";
+import {makeVisualizer} from "./visualizer.js?v=37";
+import {mergeLibrary, decodeHandoff, createLibraryStore} from "./library-storage.js?v=37";
 
 const el = id => document.getElementById(id);
 const tg = window.Telegram?.WebApp;
@@ -1160,26 +1160,6 @@ function attachDrag(handle, row, track) {
 
 // A local vinyl avatar for tracks whose catalog image is missing or unavailable.
 // Only numeric colours and coordinates go into the SVG, never artist/title text.
-function vinylAvatar(key) {
-  let seed = 0;
-  for (const ch of key) seed = (Math.imul(seed, 31) + ch.codePointAt(0)) >>> 0;
-  const hue = seed % 360;
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" width="320" height="320">
-    <defs><radialGradient id="a" cx="25%" cy="20%" r="85%">
-      <stop stop-color="hsl(${hue},90%,76%)"/>
-      <stop offset=".55" stop-color="hsl(${(hue+45)%360},68%,41%)"/>
-      <stop offset="1" stop-color="#0b102b"/>
-    </radialGradient></defs>
-    <circle cx="80" cy="80" r="80" fill="url(#a)"/>
-    <g fill="none" stroke="#fff" stroke-opacity=".22">
-      ${Array.from({length:10},(_,i)=>`<circle cx="80" cy="80" r="${34+i*4.5}"/>`).join("")}
-    </g>
-    <circle cx="80" cy="80" r="29" fill="#121027" fill-opacity=".72"/>
-    <path d="M66 76v8m7-16v24m7-31v38m7-29v20m7-14v8" stroke="#fff" stroke-linecap="round" stroke-width="4"/>
-  </svg>`;
-  return "data:image/svg+xml," + encodeURIComponent(svg);
-}
-
 function renderCover(track) {
   const cover = el("disc-cover");
   const key = track ? trackKey(track) : "";
@@ -1191,18 +1171,23 @@ function renderCover(track) {
   cover.hidden = true;
   cover.onerror = cover.onload = null;
   cover.removeAttribute("src");
-  appearance.setCover(DEFAULT_COVER);
+  appearance.setCover("");
   if (!track) return;
   function loadNext() {
     if (cover.dataset.request !== request) return;
     const url = images.shift();
-    cover.onerror = url ? loadNext : null;
+    if (!url) {
+      cover.onload = cover.onerror = null;
+      cover.removeAttribute("src");
+      return;
+    }
+    cover.onerror = loadNext;
     cover.onload = () => {
       if (cover.dataset.request !== request || !cover.naturalWidth) return;
       cover.hidden = false;
-      if (url) appearance.setCover(url);
+      appearance.setCover(url);
     };
-    cover.src = url || vinylAvatar(key);
+    cover.src = url;
   }
   loadNext();
 }
@@ -1755,11 +1740,11 @@ function updateMediaSession(track) {
     navigator.mediaSession.playbackState = document.body.classList.contains("playing") ? "playing" : "paused";
     if (!track) return;
     if (typeof MediaMetadata !== "undefined") {
-      const art = track.cover_url && /^https:\/\//i.test(track.cover_url) ? track.cover_url : DEFAULT_COVER;
+      const art = track.cover_url !== DEFAULT_COVER && /^https:\/\//i.test(track.cover_url) ? track.cover_url : "";
       navigator.mediaSession.metadata = new MediaMetadata({
         title: track.title || "ПРИЗРАК",
         artist: track.artist || "PR1ZRAK Sound",
-        artwork: art ? [{src: art, sizes: "512x512", type: "image/png"}] : [],
+        artwork: art ? [{src: art}] : [],
       });
     }
     if (!updateMediaSession._bound) {

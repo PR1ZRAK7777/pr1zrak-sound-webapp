@@ -9,7 +9,7 @@
   <meta name="referrer" content="no-referrer">
   <meta name="player-api" content="">
   <title>ПРИЗРАК — Музыкальный плеер</title>
-  <link rel="stylesheet" href="./style.css?v=36">
+  <link rel="stylesheet" href="./style.css?v=37">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
 </head>
 <body class="access-locked">
@@ -17,7 +17,7 @@
 <div id="snow" aria-hidden="true"></div>
 <main inert>
   <header class="app-header">
-    <div class="brand"><svg width="25" height="22" viewBox="0 0 25 22" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M2 9v4m5-8v12m5-15v18m5-14v10m5-7v4"/></svg> PR1ZRAK <span>SOUND</span></div>
+    <div class="brand"><svg id="pulse-mark" width="32" height="24" viewBox="0 0 36 26" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 14h6l3-6 4 14 5-19 4 15 3-7 2 3h5"/></svg> PR1ZRAK <span>SOUND</span></div>
     <button id="sleep" aria-label="Таймер сна" title="Таймер сна" aria-haspopup="dialog">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M20.7 14A9 9 0 0 1 10 3.3 9 9 0 1 0 20.7 14Z"/><path d="m17 3 1 3 3 1-3 1-1 3-1-3-3-1 3-1Z"/></svg>
       <span id="sleep-left"></span>
@@ -52,14 +52,35 @@
     <details class="appearance" id="appearance-panel">
       <summary aria-label="Оформление" title="Оформление"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M10 3 12.5 10 19 12.5 12.5 15 10 22 7.5 15 1 12.5 7.5 10Z M19 2v6M16 5h6"/></svg></summary>
       <div class="appearance-options">
+        <div class="look-head"><strong>Оформление</strong><button type="button" id="look-close">Готово</button></div>
+        <div class="look-presets" aria-label="Готовые стили">
+          <button type="button" data-look="ice">Иней</button>
+          <button type="button" data-look="sun">Закат</button>
+          <button type="button" data-look="minimal">Минимал</button>
+        </div>
+        <h3>Свет и ритм</h3>
         <label>Цвет ауры<select id="aura-color" aria-label="Цвет ауры">
           <option value="white">Белый</option><option value="purple">Фиолетовый</option>
           <option value="blue">Синий</option><option value="red">Красный</option>
           <option value="auto">Авто · по обложке</option>
+          <option value="custom">Свой цвет</option>
         </select></label>
-        <label>Фон<select id="player-background" aria-label="Фон"><option value="black">Чёрный</option><option value="cover">Размытая обложка</option></select></label>
+        <label id="custom-row" hidden>Свой цвет<input type="color" id="custom" value="#89edff"></label>
         <label>Интенсивность<select id="aura-intensity" aria-label="Интенсивность"><option value="bright">Яркая</option><option value="calm">Спокойная</option></select></label>
-        <label>Снег<select id="winter" aria-label="Снег"><option value="on">Лёгкий</option><option value="off">Выключен</option></select></label>
+        <label>Реакция на бас<input type="range" id="bass" min="0" max="160" step="1"></label>
+        <label>Скорость ауры<input type="range" id="speed" min="0" max="180" step="1"></label>
+        <label>Яркость ауры<input type="range" id="light" min="0" max="100" step="1"></label>
+        <label>Искры<select id="sparks"><option value="on">Включены</option><option value="off">Выключены</option></select></label>
+        <label>Орбита<select id="orbit"><option value="on">Включена</option><option value="off">Выключена</option></select></label>
+        <h3>Обложка и фон</h3>
+        <label>Обложка<select id="shape"><option value="circle">Круг</option><option value="tile">Квадрат</option><option value="none">Скрыта</option></select></label>
+        <label>Вращение<select id="spin"><option value="24">Обычное</option><option value="48">Медленное</option><option value="0">Без вращения</option></select></label>
+        <label>Размер<input type="range" id="size" min="22" max="46" step="1"></label>
+        <label>Фон<select id="player-background" aria-label="Фон"><option value="black">Сияние</option><option value="oled">Чёрный</option><option value="dusk">Сумерки</option><option value="cover">Размытая обложка</option></select></label>
+        <label>Размытие фона<input type="range" id="blur" min="0" max="50" step="1"></label>
+        <label>Яркость фона<input type="range" id="opacity" min="5" max="55" step="1"></label>
+        <h3>Зима и звук</h3>
+        <label>Снег<select id="winter" aria-label="Снег"><option value="on">Лёгкий</option><option value="dense">Снегопад</option><option value="off">Выключен</option></select></label>
         <label>Звук<select id="sound-mode" aria-label="Звук">
           <option value="studio">Студия (чистый)</option>
           <option value="bass">Бас+</option>
@@ -78,9 +99,6 @@
     <div class="aura-container" id="aura-wrapper" role="button" tabindex="0" aria-label="Воспроизвести" title="Нажмите для воспроизведения/паузы">
       <canvas id="aura-canvas" width="340" height="340" aria-label="Аура трека"></canvas>
       <div class="disc" aria-hidden="true">
-        <svg viewBox="0 0 64 64" fill="none" stroke="white" stroke-width="4" stroke-linecap="round">
-          <path d="M10 29v6m9-14v22m9-32v42m9-34v26m9-21v16m9-12v8"/>
-        </svg>
         <img id="disc-cover" alt="" hidden>
       </div>
     </div>
@@ -235,6 +253,6 @@
     <a class="access-return" href="https://t.me/PR1ZRAKWORK_BOT">Вернуться в бот</a>
   </div>
 </section>
-<script type="module" src="./app.js?v=36"></script>
+<script type="module" src="./app.js?v=37"></script>
 </body>
 </html>

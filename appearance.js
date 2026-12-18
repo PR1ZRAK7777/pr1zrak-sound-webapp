@@ -1,30 +1,59 @@
 // Local visual preferences never affect playback, volume or access permissions.
 const PALETTE = {white:[255,255,255],purple:[182,120,255],blue:[90,180,255],red:[255,90,115]};
-const DEFAULTS = {color:"white",background:"black",winter:"on",intensity:"bright"};
+const DEFAULTS = {
+  color:"white", custom:"#89edff", background:"black", winter:"on", intensity:"bright",
+  size:33, blur:36, opacity:23, speed:100, bass:100, light:100,
+  shape:"circle", spin:"24", sparks:"on", orbit:"on"
+};
+const looks = {
+  ice:{color:"custom",custom:"#88eaff",speed:65,winter:"dense",spin:"48"},
+  sun:{color:"custom",custom:"#ff996f",background:"dusk",winter:"off",bass:130,shape:"tile",spin:"0"},
+  minimal:{background:"oled",speed:35,bass:55,light:72,intensity:"calm",sparks:"off",orbit:"off",spin:"0",winter:"off"}
+};
 const KEY = "pr1zrak_appearance_v1";
 export function createAppearance(visualizer) {
   let saved={};
   try { saved=JSON.parse(localStorage.getItem(KEY)||"{}"); } catch (_) {}
-  const valid=(value,options,fallback)=>options.includes(value)?value:fallback;
-  const settings={
-    color:valid(saved?.color,[...Object.keys(PALETTE),"auto"],"white"),
-    background:valid(saved?.background,["black","cover"],"black"),
-    winter:valid(saved?.winter,["on","off"],"on"),
-    intensity:valid(saved?.intensity,["bright","calm"],"bright")
-  };
+  const settings={...DEFAULTS};
+  const ids={color:"aura-color",background:"player-background",intensity:"aura-intensity"};
+  const controls={};
+  for(const name of Object.keys(DEFAULTS)){
+    const c=controls[name]=document.getElementById(ids[name] || name);
+    const v=saved?.[name];
+    if(c.type==="range"){
+      if(Number.isFinite(v)) settings[name]=Math.min(+c.max,Math.max(+c.min,v));
+    } else if(c.type==="color"){
+      if(typeof v==="string" && /^#[0-9a-f]{6}$/i.test(v)) settings[name]=v;
+    } else if([...c.options].some(o=>o.value===v)) settings[name]=v;
+  }
   let cover="", sampled=null, generation=0;
   const backdrop=document.getElementById("cover-backdrop");
   const snow=document.getElementById("snow");
-  for(let i=0;i<32;i++){
-    const dot=document.createElement("i");
-    dot.style.cssText=`left:${(i*37)%100}%;--size:${1.5+i%4*.7}px;animation-duration:${13+i%9}s;animation-delay:-${(i*.618%1)*(13+i%9)}s;opacity:${.22+i%5*.1}`;
-    snow.append(dot);
+  function snowCount(count){
+    while(snow.childElementCount>count) snow.lastElementChild.remove();
+    for(let i=snow.childElementCount;i<count;i++){
+      const dot=document.createElement("i");
+      dot.style.cssText=`left:${(i*37)%100}%;--size:${1.5+i%4*.7}px;animation-duration:${13+i%9}s;animation-delay:-${(i*.618%1)*(13+i%9)}s;opacity:${.22+i%5*.1}`;
+      snow.append(dot);
+    }
   }
-  const controls={winter:document.getElementById("winter"),color:document.getElementById("aura-color"),background:document.getElementById("player-background"),intensity:document.getElementById("aura-intensity")};
+  document.getElementById("look-close").onclick=()=>{
+    document.getElementById("appearance-panel").open=false;
+  };
+  const root=document.documentElement;
   function apply() {
     snow.hidden=settings.winter==="off";
-    const rgb=PALETTE[settings.color] || sampled || PALETTE.purple;
-    visualizer.setAppearance(rgb,settings.intensity);
+    snowCount(settings.winter==="dense"?70:32);
+    document.getElementById("custom-row").hidden=settings.color!=="custom";
+    const rgb=settings.color==="custom" ? settings.custom.match(/../g).map(v=>parseInt(v,16))
+      : PALETTE[settings.color] || sampled || PALETTE.purple;
+    visualizer.setAppearance(rgb,settings.intensity,settings);
+    for(const prop of ["background","shape","spin","orbit"]) root.dataset[prop]=settings[prop];
+    root.style.setProperty("--cover-size",settings.size+"%");
+    root.style.setProperty("--spin-time",settings.spin+"s");
+    root.style.setProperty("--cover-opacity",settings.opacity/100);
+    root.style.setProperty("--cover-blur",settings.blur+"px");
+    root.style.setProperty("--aura-light",settings.light/100);
     document.documentElement.style.setProperty("--aura-rgb",rgb.join(", "));
     backdrop.style.backgroundImage=cover ? `url(${JSON.stringify(cover)})` : "none";
     backdrop.classList.toggle("visible",settings.background==="cover" && Boolean(cover));
@@ -49,10 +78,20 @@ export function createAppearance(visualizer) {
       if(settings.color==="auto") apply();
     } catch (_) { /* Covers without CORS use the purple fallback; playback is unaffected. */ }
   }
-  for(const [name,control] of Object.entries(controls)) control.addEventListener("change",()=>{
-    settings[name]=control.value;
+  function save() {
     try {localStorage.setItem(KEY,JSON.stringify(settings));}catch(_){}
-    apply();if(name==="color" && settings.color==="auto" && cover && !sampled) sample(cover,generation);
+    apply();
+  }
+  for(const [name,control] of Object.entries(controls)) {
+    control.addEventListener(control.tagName==="SELECT"?"change":"input",()=>{
+      settings[name]=control.type==="range"?control.valueAsNumber:control.value;
+      save();
+      if(name==="color" && settings.color==="auto" && cover && !sampled) sample(cover,generation);
+    });
+  }
+  for(const button of document.querySelectorAll("[data-look]")) button.addEventListener("click",()=>{
+    Object.assign(settings,DEFAULTS,looks[button.dataset.look]);
+    save();
   });
   document.getElementById("appearance-reset").onclick=()=>{
     Object.assign(settings,DEFAULTS);try{localStorage.removeItem(KEY);}catch(_){}apply();
@@ -60,7 +99,12 @@ export function createAppearance(visualizer) {
   apply();
   return {setCover(value){
     let next="";
-    try {const url=new URL(value,location.href);if(url.protocol==="https:" || url.origin===location.origin)next=url.href;}catch(_){}
+    if(value){
+      try {
+        const url=new URL(value,location.href);
+        if(url.protocol==="https:" || url.origin===location.origin) next=url.href;
+      } catch (_) { next=""; }
+    }
     if(next===cover)return;
     cover=next;sampled=null;generation++;apply();
     if(settings.color==="auto" && cover)sample(cover,generation);

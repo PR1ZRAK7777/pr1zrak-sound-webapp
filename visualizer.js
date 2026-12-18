@@ -103,7 +103,8 @@ export function makeVisualizer(auraCanvas, legacySpectrum = null, legacySleeve =
   let volume = 1;
   let visualVolume = 1;
   let rgb = "255, 255, 255";
-  let intensity = 1;
+  let intensity = 1, sensitivity = 1, speed = 1, sparks = true;
+  const mark = document.getElementById("pulse-mark");
 
   let bins;
   function renderFrame(now) {
@@ -156,7 +157,7 @@ export function makeVisualizer(auraCanvas, legacySpectrum = null, legacySleeve =
     }
 
     if (reduce.matches) bass = treble = 0;
-    bass *= visualVolume * intensity;
+    bass = Math.min(1, bass * visualVolume * intensity * sensitivity);
     treble *= visualVolume * intensity;
     // Плавное сглаживание: мгновенная атака удара, плавный спад
     if (bass > smoothedBass) {
@@ -165,7 +166,11 @@ export function makeVisualizer(auraCanvas, legacySpectrum = null, legacySleeve =
       smoothedBass += (bass - smoothedBass) * 0.16; // естественное затухание
     }
 
-    if (!reduce.matches) beatPhase += dt * (2.0 + smoothedBass * 4.2);
+    if (!reduce.matches) beatPhase += dt * speed * (2.0 + smoothedBass * 4.2);
+    if (mark) {
+      const strength = isCurrentlyPlaying && !reduce.matches ? smoothedBass : 0;
+      mark.style.transform = "scaleY(" + (.72 + strength * .60) + ")";
+    }
 
     // 2. Отрисовка круговой флюидной ауры на Canvas (340x340)
     if (aCtx && auraCanvas) {
@@ -287,9 +292,9 @@ export function makeVisualizer(auraCanvas, legacySpectrum = null, legacySleeve =
       aCtx.globalAlpha = meshGlobalAlpha;
       const dt60 = dt * 60;
       const sparkStep = smoothedBass * 0.007;
-      for (let i = 0; i < particles.length; i++) {
+      for (let i = 0; sparks && i < particles.length; i++) {
         const pt = particles[i];
-        if (!reduce.matches) pt.angle += (pt.angularVel + sparkStep) * dt60;
+        if (!reduce.matches) pt.angle += (pt.angularVel + sparkStep) * dt60 * speed;
 
         // Импульс от баса: частицы взрываются наружу
         if (smoothedBass > 0.18) {
@@ -370,7 +375,10 @@ export function makeVisualizer(auraCanvas, legacySpectrum = null, legacySleeve =
       if (timeGetter) externalTimeGetter = timeGetter;
       startLoop();
     },
-    setAppearance: (color, level) => {
+    setAppearance: (color, level, options = {}) => {
+      sensitivity = (options.bass ?? 100) / 100;
+      speed = (options.speed ?? 100) / 100;
+      sparks = options.sparks !== "off";
       if (Array.isArray(color) && color.length === 3 && color.every(n => Number.isFinite(n) && n >= 0 && n <= 255))
         rgb = color.map(Math.round).join(", ");
       intensity = level === "calm" ? 0.55 : 1;
