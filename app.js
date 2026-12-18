@@ -1,9 +1,9 @@
-import {rankSearch, telegramQuery, flipLayout} from "./search.js?v=35";
-import {createAppearance} from "./appearance.js?v=35";
-import {API_BASE, PLAYER_USER_ID, checkPlayerAccess, fetchPlayerAudio, playerHeaders} from "./player-access.js?v=35";
-import {appendWaveBatch, discoveryContext, waveProgress, waveRecentKey, WAVE_MIN_TRACKS, WAVE_BATCH_SIZE, buildPersonalizedBatch, recordWaveCompletion, replaceWaveTail, shuffleUpcoming as shuffleQueue} from "./wave-engine.js?v=35";
-import {makeVisualizer} from "./visualizer.js?v=35";
-import {mergeLibrary, decodeHandoff, createLibraryStore} from "./library-storage.js?v=35";
+import {rankSearch, telegramQuery, flipLayout} from "./search.js?v=36";
+import {createAppearance} from "./appearance.js?v=36";
+import {API_BASE, PLAYER_USER_ID, checkPlayerAccess, fetchPlayerAudio, playerHeaders} from "./player-access.js?v=36";
+import {appendWaveBatch, discoveryContext, waveProgress, waveRecentKey, WAVE_MIN_TRACKS, WAVE_BATCH_SIZE, buildPersonalizedBatch, recordWaveCompletion, replaceWaveTail, shuffleUpcoming as shuffleQueue} from "./wave-engine.js?v=36";
+import {makeVisualizer} from "./visualizer.js?v=36";
+import {mergeLibrary, decodeHandoff, createLibraryStore} from "./library-storage.js?v=36";
 
 const el = id => document.getElementById(id);
 const tg = window.Telegram?.WebApp;
@@ -915,16 +915,22 @@ function replaceQueue(items) {
   index = Math.max(0, nextIndex);
 }
 
+function showCollection() {
+  const hearts = list === "hearts";
+  replaceQueue(hearts ? libraryTracks.filter(t => t.starred === true) : [...libraryTracks]);
+  el("status").textContent = hearts ? (tracks.length ? "Избранное" : "Нажмите ♡ у любимого трека")
+    : (tracks.length ? "Личная библиотека" : "В библиотеке пока пусто.");
+}
+
 function updateLibrary(items) {
   const prevKeys = new Set(libraryTracks.map(trackKey));
   const nextKeys = new Set(items.map(trackKey));
   const membershipChanged = prevKeys.size !== nextKeys.size || [...nextKeys].some(k => !prevKeys.has(k));
   libraryTracks = items;
-  liked = new Set(items.map(track => track.id));
+  liked = new Set(items.filter(t => t.starred === true).map(track => track.id));
   libraryStore.cache(items);
-  if (list === "favorites") {
-    replaceQueue([...items]);
-    el("status").textContent = tracks.length ? "Личная библиотека" : "В библиотеке пока пусто.";
+  if (list === "favorites" || list === "hearts") {
+    showCollection();
   } else if (waveInitialized && list === "wave" && membershipChanged && waveProgress(items).unlocked) {
     waveSession.library = [...items];
     if (tracks.length) {
@@ -1057,6 +1063,8 @@ function openTrackMenu(track, button) {
   if (same) return;
   menuTrack = {track, button};
   const saved = Boolean(savedTrack(track));
+  el("menu-save").hidden = saved;
+  el("menu-heart").textContent = savedTrack(track)?.starred ? "Убрать из избранного" : "В избранное";
   el("menu-promote").hidden = !saved;
   el("menu-remove").hidden = !saved;
   trackMenu.hidden = false;
@@ -1077,6 +1085,8 @@ function positionTrackMenu() {
     ? Math.max(8, bounds.top - trackMenu.offsetHeight - 4) : bounds.bottom + 4) + "px";
 }
 
+el("menu-save").onclick = () => { closeTrackMenu(); saveChoice(menuTrack.track, false); };
+el("menu-heart").onclick = () => { closeTrackMenu(); saveChoice(menuTrack.track, true); };
 el("menu-download").onclick = () => {
   closeTrackMenu();
   triggerDirectDownload(menuTrack.track).catch(showError);
@@ -1148,6 +1158,55 @@ function attachDrag(handle, row, track) {
   };
 }
 
+// A local vinyl avatar for tracks whose catalog image is missing or unavailable.
+// Only numeric colours and coordinates go into the SVG, never artist/title text.
+function vinylAvatar(key) {
+  let seed = 0;
+  for (const ch of key) seed = (Math.imul(seed, 31) + ch.codePointAt(0)) >>> 0;
+  const hue = seed % 360;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" width="320" height="320">
+    <defs><radialGradient id="a" cx="25%" cy="20%" r="85%">
+      <stop stop-color="hsl(${hue},90%,76%)"/>
+      <stop offset=".55" stop-color="hsl(${(hue+45)%360},68%,41%)"/>
+      <stop offset="1" stop-color="#0b102b"/>
+    </radialGradient></defs>
+    <circle cx="80" cy="80" r="80" fill="url(#a)"/>
+    <g fill="none" stroke="#fff" stroke-opacity=".22">
+      ${Array.from({length:10},(_,i)=>`<circle cx="80" cy="80" r="${34+i*4.5}"/>`).join("")}
+    </g>
+    <circle cx="80" cy="80" r="29" fill="#121027" fill-opacity=".72"/>
+    <path d="M66 76v8m7-16v24m7-31v38m7-29v20m7-14v8" stroke="#fff" stroke-linecap="round" stroke-width="4"/>
+  </svg>`;
+  return "data:image/svg+xml," + encodeURIComponent(svg);
+}
+
+function renderCover(track) {
+  const cover = el("disc-cover");
+  const key = track ? trackKey(track) : "";
+  const images = [...new Set([track?.cover_url, savedTrack(track)?.cover_url]
+    .filter(url => url && url !== DEFAULT_COVER && /^https:\/\//i.test(url)))];
+  const request = JSON.stringify([key, ...images]);
+  if (cover.dataset.request === request) return;
+  cover.dataset.request = request;
+  cover.hidden = true;
+  cover.onerror = cover.onload = null;
+  cover.removeAttribute("src");
+  appearance.setCover(DEFAULT_COVER);
+  if (!track) return;
+  function loadNext() {
+    if (cover.dataset.request !== request) return;
+    const url = images.shift();
+    cover.onerror = url ? loadNext : null;
+    cover.onload = () => {
+      if (cover.dataset.request !== request || !cover.naturalWidth) return;
+      cover.hidden = false;
+      if (url) appearance.setCover(url);
+    };
+    cover.src = url || vinylAvatar(key);
+  }
+  loadNext();
+}
+
 function render() {
   activeDrag?.();
   closeTrackMenu();
@@ -1162,26 +1221,16 @@ function render() {
   el("list-title").hidden = locked;
   if (el("wave-refresh")) el("wave-refresh").hidden = list !== "wave" || locked;
   const t = current();
-  const art = t?.cover_url || DEFAULT_COVER;
-  appearance.setCover(art);
-  const cover = el("disc-cover");
-  if (cover.dataset.url !== art) {
-    cover.dataset.url = art;
-    cover.hidden = true;
-    cover.removeAttribute("src");
-    if (art !== DEFAULT_COVER && /^https:\/\//i.test(art)) {
-      cover.onload = () => { cover.hidden = false; };
-      cover.onerror = () => { cover.hidden = true; };
-      cover.src = art;
-    }
-  }
+  renderCover(t);
   for (const id of ["play","download-tg","seek","prev","next"]) el(id).disabled = !t;
   if (!isBufferPlaying && !audio.getAttribute("src")) el("time-total").textContent = clock(t?.duration_sec || 0);
   el("like").disabled = !t;
-  el("title").textContent = t ? t.title : (list === "favorites" ? "Мои треки" : "ПРИЗРАК");
-  el("artist").textContent = t ? t.artist : (list === "favorites" ? "Любимая музыка" : "PR1ZRAK Sound");
+  el("title").textContent = t ? t.title : (list === "hearts" ? "Избранное" : list === "favorites" ? "Мои треки" : "ПРИЗРАК");
+  el("artist").textContent = t ? t.artist : (list === "favorites" ? "Личная библиотека" : "PR1ZRAK Sound");
 
-  const isLiked = Boolean(savedTrack(t));
+  const isLiked = savedTrack(t)?.starred === true;
+  el("like").title = isLiked ? "Убрать из избранного" : "В избранное";
+  el("like").setAttribute("aria-label", el("like").title);
   updateLikeIcon(isLiked);
   el("like").setAttribute("aria-pressed", String(isLiked));
 
@@ -1199,7 +1248,7 @@ function render() {
     if (list === "favorites") {
       emptyLi.innerHTML = "В «Моих треках» пока пусто.<br>Отправьте себе трек через бота или сохраните его в плеере.";
     } else {
-      emptyLi.textContent = "Список воспроизведения пуст.";
+      emptyLi.textContent = list === "hearts" ? "Здесь появятся треки, которые вы отметите сердцем." : "Список воспроизведения пуст.";
     }
     queueEl.append(emptyLi);
     return;
@@ -1847,13 +1896,12 @@ async function select(name, softRecentIds = []) {
 
   const lt = el("list-title");
   if (lt) {
-    lt.textContent = name === "favorites" ? "Мои треки" : "Моя Волна";
+    lt.textContent = name === "hearts" ? "Избранное" : name === "favorites" ? "Мои треки" : "Моя Волна";
   }
 
-  if (name === "favorites") {
-    replaceQueue([...libraryTracks]);
+  if (name === "favorites" || name === "hearts") {
+    showCollection();
     render();
-    el("status").textContent = tracks.length ? "Личная библиотека" : "В библиотеке пока пусто.";
     await refreshLibrary();
     return;
   }
@@ -2241,31 +2289,33 @@ searchInput.addEventListener("keydown", e => {
   if (e.key === "Enter" && !e.isComposing) doSearch();
 });
 
-el("like").onclick = async () => {
-  const t = current();
-  if (!t) return;
+const savingChoices = new Set();
+el("like").onclick = () => saveChoice(current(), true);
+async function saveChoice(t, toggleHeart) {
+  if (!t || removingTracks || savingChoices.has(trackKey(t))) return;
+  const saved = savedTrack(t);
+  if (saved && !toggleHeart) return;
+  savingChoices.add(trackKey(t));
   haptic("medium");
   el("like").disabled = true;
   try {
-    const saved = savedTrack(t);
-    if (saved) {
-      confirmRemoval([trackKey(saved)]);
-      return;
-    }
-    if (removingTracks) return;
     ++libraryRevision;
-    const id = catalogId(t);
+    const id = saved ? null : catalogId(t);
     if (id && API_BASE && !await api("like", {method: "POST", body: JSON.stringify({id})})) {
       throw Error("Не удалось сохранить трек на сервере");
     }
-    const track = id && API_BASE ? {...t, fromBotProfile: true} : t;
-    unskipTrack(track);
+    const track = {...(saved || t), starred: toggleHeart && !saved?.starred};
+    if (id && API_BASE) track.fromBotProfile = true;
+    if (!saved || track.starred) unskipTrack(track);
+    ++libraryRevision;
     updateLibrary(mergeLibrary(libraryTracks, [track]));
+    showToast(track.starred ? "В избранном" : saved ? "Убрано из избранного" : "Добавлено в мои треки");
     try { await libraryStore.save([track]); }
     catch (_) { showToast("Сохранено на устройстве. Синхронизация с Telegram ожидает подключения."); }
   } catch (e) {
     showError(e);
   } finally {
+    savingChoices.delete(trackKey(t));
     el("like").disabled = !current();
   }
 };
@@ -2391,7 +2441,7 @@ async function importLaunchTracks() {
       showToast(synced ? `Сохранено в Telegram: ${imported.length} треков` : "Треки сохранены на устройстве");
     }
   } catch (error) { showToast(error.message || "Не удалось сохранить импорт в облаке", 5000); }
-  liked = new Set(libraryTracks.map(t => t.id));
+  liked = new Set(libraryTracks.filter(t => t.starred === true).map(t => t.id));
 
 }
 
@@ -2436,7 +2486,7 @@ async function init() {
 window.addEventListener("hashchange", async () => {
   el("appearance-panel").open = false;
   await importLaunchTracks();
-  if (list === "favorites" || list === "wave") await select(list);
+  if (list === "favorites" || list === "hearts" || list === "wave") await select(list);
   else render();
 });
 function refreshActiveLists() {

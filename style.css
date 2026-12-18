@@ -391,3 +391,12 @@ li.track-row.drop-target { outline: 1px solid #fff; }
 @media (prefers-reduced-motion: reduce) {
   #track-menu:not([hidden]), #confirm-remove[open], .modal-overlay, .modal-content { animation: none; }
 }
+
+/* v36 · winter */
+#snow {position:fixed;inset:0;pointer-events:none;overflow:hidden;z-index:4;mask-image:linear-gradient(black, #0009 60%,#0004)}
+#snow i {position:absolute;top:-10px;width:var(--size);height:var(--size);background:#effaff;border-radius:100%;box-shadow:0 0 5px #bdeaff99;animation:snowfall linear infinite}
+@keyframes snowfall {0%{transform:translate(-5px,0)}45%{transform:translate(16px,46vh)}100%{transform:translate(-8px,calc(100vh + 20px))}}
+.access-locked #snow {display:none}
+@media(prefers-reduced-motion:reduce){#snow{display:none}}
+nav:has(#tab-search[aria-pressed=true]) button {font-size:clamp(10px,3vw,13px);padding:0 2px}
+@media(max-width:365px){nav button{font-size:11px;padding:0 2px}}

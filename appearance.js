@@ -1,6 +1,6 @@
 // Local visual preferences never affect playback, volume or access permissions.
 const PALETTE = {white:[255,255,255],purple:[182,120,255],blue:[90,180,255],red:[255,90,115]};
-const DEFAULTS = {color:"white",background:"black",intensity:"bright"};
+const DEFAULTS = {color:"white",background:"black",winter:"on",intensity:"bright"};
 const KEY = "pr1zrak_appearance_v1";
 export function createAppearance(visualizer) {
   let saved={};
@@ -9,12 +9,20 @@ export function createAppearance(visualizer) {
   const settings={
     color:valid(saved?.color,[...Object.keys(PALETTE),"auto"],"white"),
     background:valid(saved?.background,["black","cover"],"black"),
+    winter:valid(saved?.winter,["on","off"],"on"),
     intensity:valid(saved?.intensity,["bright","calm"],"bright")
   };
   let cover="", sampled=null, generation=0;
   const backdrop=document.getElementById("cover-backdrop");
-  const controls={color:document.getElementById("aura-color"),background:document.getElementById("player-background"),intensity:document.getElementById("aura-intensity")};
+  const snow=document.getElementById("snow");
+  for(let i=0;i<32;i++){
+    const dot=document.createElement("i");
+    dot.style.cssText=`left:${(i*37)%100}%;--size:${1.5+i%4*.7}px;animation-duration:${13+i%9}s;animation-delay:-${(i*.618%1)*(13+i%9)}s;opacity:${.22+i%5*.1}`;
+    snow.append(dot);
+  }
+  const controls={winter:document.getElementById("winter"),color:document.getElementById("aura-color"),background:document.getElementById("player-background"),intensity:document.getElementById("aura-intensity")};
   function apply() {
+    snow.hidden=settings.winter==="off";
     const rgb=PALETTE[settings.color] || sampled || PALETTE.purple;
     visualizer.setAppearance(rgb,settings.intensity);
     document.documentElement.style.setProperty("--aura-rgb",rgb.join(", "));
