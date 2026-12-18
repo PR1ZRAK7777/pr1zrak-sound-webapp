@@ -32,5 +32,6 @@ export async function checkPlayerAccess() {
 export function playerHeaders() { return {Authorization:"Bearer "+token}; }
 export function fetchPlayerAudio(url) {
   const protectedAudio=API_BASE && url.startsWith(API_BASE+"/api/");
-  return fetch(url,protectedAudio?{headers:playerHeaders(),cache:"no-store"}:{});
+  const options = protectedAudio ? {headers:playerHeaders(), cache:"no-store"} : {};
+  return fetch(url, {...options, signal:AbortSignal.timeout(30000)});
 }

@@ -1,7 +1,3 @@
-// visualizer.js - Монохромная 360° неоновая флюидная аура-кольцо под биты
-// Пиксель-перфектное центрирование, строгая симметрия, глубокая темная пустота в центре,
-// без винила и плеера в середине, динамически расширяется под бит.
-
 export function makeVisualizer(auraCanvas, legacySpectrum = null, legacySleeve = null) {
   let ctx = null;
   let analyser = null;
@@ -12,6 +8,8 @@ export function makeVisualizer(auraCanvas, legacySpectrum = null, legacySleeve =
   const cx = VIRTUAL_SIZE / 2; // 170.0
   const cy = VIRTUAL_SIZE / 2; // 170.0
 
+  let animFrame = null;
+  let prevTime = performance.now();
   function syncCanvasSize() {
     if (!auraCanvas || !aCtx) return;
     const rect = auraCanvas.getBoundingClientRect();
@@ -24,6 +22,7 @@ export function makeVisualizer(auraCanvas, legacySpectrum = null, legacySleeve =
     }
     const scale = pixelSize / VIRTUAL_SIZE;
     aCtx.setTransform(scale, 0, 0, scale, 0, 0);
+    startLoop();
   }
 
   syncCanvasSize();
@@ -67,9 +66,36 @@ export function makeVisualizer(auraCanvas, legacySpectrum = null, legacySleeve =
   // Параметрическая сетка волнового кольца (26 полос x 144 точки = 3744 частицы)
   const BANDS = 26;
   const POINTS_PER_BAND = 144;
+  const TWO_PI = Math.PI * 2;
+  const cosU = new Float32Array(POINTS_PER_BAND);
+  const sinU = new Float32Array(POINTS_PER_BAND);
+  const u4 = new Float32Array(POINTS_PER_BAND);
+  const u6 = new Float32Array(POINTS_PER_BAND);
+  const u8 = new Float32Array(POINTS_PER_BAND);
+  const binIdx = new Uint8Array(POINTS_PER_BAND);
+  for (let p = 0; p < POINTS_PER_BAND; p++) {
+    const u = (p / POINTS_PER_BAND) * TWO_PI;
+    cosU[p] = Math.cos(u);
+    sinU[p] = Math.sin(u);
+    u4[p] = u * 4;
+    u6[p] = u * 6;
+    u8[p] = u * 8;
+    binIdx[p] = Math.min(31, Math.floor(Math.abs(Math.sin(u * 2)) * 28));
+  }
+  const vArr = new Float32Array(BANDS);
+  const bandCore = new Uint8Array(BANDS);
+  const bandAlphaBase = new Float32Array(BANDS);
+  const bandZBase = new Float32Array(BANDS);
+  const bandCosVPi = new Float32Array(BANDS);
+  for (let b = 0; b < BANDS; b++) {
+    const v = (b / (BANDS - 1)) - 0.5;
+    vArr[b] = v;
+    bandCore[b] = Math.abs(v) < 0.18 ? 1 : 0;
+    bandAlphaBase[b] = 1.0 - Math.abs(v) * 1.1;
+    bandZBase[b] = Math.sin(v * Math.PI) * 10;
+    bandCosVPi[b] = 0.9 + Math.cos(v * Math.PI);
+  }
 
-  let animFrame = null;
-  let prevTime = performance.now();
   let beatPhase = 0;
   let smoothedBass = 0;
   let isCurrentlyPlaying = false;
@@ -79,7 +105,12 @@ export function makeVisualizer(auraCanvas, legacySpectrum = null, legacySleeve =
   let rgb = "255, 255, 255";
   let intensity = 1;
 
+  let bins;
   function renderFrame(now) {
+    if (!reduce.matches && !isCurrentlyPlaying && now - prevTime < 1000 / 24 && Math.abs(volume - visualVolume) < .001) {
+      animFrame = requestAnimationFrame(renderFrame);
+      return;
+    }
     const dt = Math.min((now - prevTime) / 1000, 0.1);
     prevTime = now;
     visualVolume += (volume - visualVolume) * Math.min(1, dt * 10);
@@ -87,16 +118,17 @@ export function makeVisualizer(auraCanvas, legacySpectrum = null, legacySleeve =
     // 1. Получение басовой энергии
     let bass = 0;
     let treble = 0;
-    let bins = null;
-
-    if (analyser) {
-      bins = new Uint8Array(analyser.frequencyBinCount);
+    if (analyser && !reduce.matches && isCurrentlyPlaying) {
+      if (bins?.length !== analyser.frequencyBinCount) bins = new Uint8Array(analyser.frequencyBinCount);
       analyser.getByteFrequencyData(bins);
-      const subBins = bins.slice(0, 4);
-      const kickBins = bins.slice(4, 9);
-      const subEnergy = subBins.reduce((a, b) => a + b, 0) / (subBins.length * 255);
-      const kickEnergy = kickBins.reduce((a, b) => a + b, 0) / (kickBins.length * 255);
-      const trebleEnergy = bins.slice(20, 40).reduce((a, b) => a + b, 0) / (20 * 255);
+      const average = (start, end) => {
+        let total = 0;
+        for (let i = start; i < end; ++i) total += bins[i] || 0;
+        return total / ((end - start) * 255);
+      };
+      const subEnergy = average(0, 4);
+      const kickEnergy = average(4, 9);
+      const trebleEnergy = average(20, 40);
 
       const rawBass = Math.max(subEnergy * 1.35, kickEnergy * 1.15);
       if (rawBass > 0.04) {
@@ -139,7 +171,7 @@ export function makeVisualizer(auraCanvas, legacySpectrum = null, legacySleeve =
     if (aCtx && auraCanvas) {
       aCtx.clearRect(0, 0, VIRTUAL_SIZE, VIRTUAL_SIZE);
       aCtx.save();
-      const auraScale = 0.62 + visualVolume * 0.38;
+      const auraScale = 0.76 + visualVolume * 0.24;
       aCtx.translate(cx, cy);
       aCtx.scale(auraScale, auraScale);
       aCtx.translate(-cx, -cy);
@@ -168,82 +200,96 @@ export function makeVisualizer(auraCanvas, legacySpectrum = null, legacySleeve =
       aCtx.fill();
       aCtx.restore();
 
+      // Внутренний ореол вокруг обложки/диска
+      aCtx.save();
+      aCtx.strokeStyle = `rgba(${rgb}, ${(0.18 + smoothedBass * 0.42) * (0.4 + visualVolume * 0.6)})`;
+      aCtx.lineWidth = 1.6 + smoothedBass * 1.8;
+      aCtx.beginPath();
+      aCtx.arc(cx, cy, currentRadius * 0.56 + smoothedBass * 4, 0, TWO_PI);
+      aCtx.stroke();
+      aCtx.restore();
+
       // Б. Вспышки лучей (Radial Bloom Needles) при басовых ударах
       if (smoothedBass > 0.20) {
         const rayCount = 32;
         aCtx.save();
         const rayAlpha = Math.min(0.85, (smoothedBass - 0.20) * 1.15);
+        const rInner = currentRadius + ribbonWidth * 0.38;
+        const rOuter = Math.min(156, currentRadius + ribbonWidth * 0.48 + 6 + smoothedBass * 24);
+        aCtx.lineCap = "round";
+        // Мягкий внешний ореол без дорогого GPU shadowBlur
+        aCtx.strokeStyle = `rgba(${rgb}, ${rayAlpha * 0.25})`;
+        aCtx.lineWidth = 3.2;
+        aCtx.beginPath();
+        for (let r = 0; r < rayCount; r++) {
+          const rayAngle = (r / rayCount) * TWO_PI + beatPhase * 0.06;
+          const ca = Math.cos(rayAngle), sa = Math.sin(rayAngle);
+          aCtx.moveTo(cx + ca * rInner, cy + sa * rInner);
+          aCtx.lineTo(cx + ca * rOuter, cy + sa * rOuter);
+        }
+        aCtx.stroke();
         aCtx.strokeStyle = `rgba(${rgb}, ${rayAlpha})`;
         aCtx.lineWidth = 1.1;
-        aCtx.shadowBlur = 8;
-        aCtx.shadowColor = `rgb(${rgb})`;
+        aCtx.beginPath();
         for (let r = 0; r < rayCount; r++) {
-          const rayAngle = (r / rayCount) * Math.PI * 2 + beatPhase * 0.06;
-          const rInner = currentRadius + ribbonWidth * 0.38;
-          const rOuter = Math.min(156, currentRadius + ribbonWidth * 0.48 + 6 + smoothedBass * 24);
-          aCtx.beginPath();
-          aCtx.moveTo(cx + Math.cos(rayAngle) * rInner, cy + Math.sin(rayAngle) * rInner);
-          aCtx.lineTo(cx + Math.cos(rayAngle) * rOuter, cy + Math.sin(rayAngle) * rOuter);
-          aCtx.stroke();
+          const rayAngle = (r / rayCount) * TWO_PI + beatPhase * 0.06;
+          const ca = Math.cos(rayAngle), sa = Math.sin(rayAngle);
+          aCtx.moveTo(cx + ca * rInner, cy + sa * rInner);
+          aCtx.lineTo(cx + ca * rOuter, cy + sa * rOuter);
         }
+        aCtx.stroke();
         aCtx.restore();
       }
 
       // В. Отрисовка объёмной 3D-сетки флюидного волнового кольца (Particle Mesh Ribbon)
       // СТРОГО СИММЕТРИЧНЫЕ ЧЁТНЫЕ ГАРМОНИКИ (4, 6, 8): центр ауры ВСЕГДА в идеальном центре (cx, cy)
+      const bp14 = beatPhase * 1.4;
+      const bp18 = beatPhase * 1.8;
+      const bp24 = beatPhase * 2.4;
+      const bp30 = beatPhase * 3.0;
+      const amp1 = 3.5 + smoothedBass * 9;
+      const amp2 = 2.0 + smoothedBass * 6;
+      const amp3 = 1.2 + smoothedBass * 4;
+      const freqScale = (4 + smoothedBass * 10) / 255;
+      const hasBins = Boolean(bins && isCurrentlyPlaying && !reduce.matches);
+      const meshGlobalAlpha = (0.25 + visualVolume * 0.75) * (0.55 + intensity * 0.45);
+      const sizePulse = 1 + smoothedBass * 0.22;
+
+      aCtx.globalAlpha = meshGlobalAlpha;
       for (let b = 0; b < BANDS; b++) {
-        const v = (b / (BANDS - 1)) - 0.5; // от -0.5 до +0.5
+        const v = vArr[b];
         const bandOffset = v * ribbonWidth;
-        const isCore = Math.abs(v) < 0.18;
-
-        // Цвет и прозрачность слоя
-        let layerAlpha = (1.0 - Math.abs(v) * 1.1) * (0.45 + smoothedBass * 0.55);
-        layerAlpha = Math.max(0.12, Math.min(1.0, layerAlpha));
-
-        const baseFill = isCore ? `rgba(${rgb}, ${layerAlpha})` : `rgba(${rgb}, ${layerAlpha * 0.8})`;
-        aCtx.fillStyle = baseFill;
-        aCtx.globalAlpha = (0.25 + visualVolume * 0.75) * (0.55 + intensity * 0.45);
+        const layerAlpha = Math.max(0.12, Math.min(1.0, bandAlphaBase[b] * (0.45 + smoothedBass * 0.55)));
+        aCtx.fillStyle = bandCore[b] ? `rgba(${rgb}, ${layerAlpha})` : `rgba(${rgb}, ${layerAlpha * 0.8})`;
+        const v16 = v * 1.6;
+        const v22 = v * 2.2;
+        const zBand = bandZBase[b];
+        const pBase = bandCosVPi[b] * sizePulse;
 
         for (let p = 0; p < POINTS_PER_BAND; p++) {
-          const u = (p / POINTS_PER_BAND) * Math.PI * 2;
-
-          // Волновые гармоники с четными коэффициентами для абсолютной осевой симметрии
-          const w1 = Math.sin(u * 4 + beatPhase * 2.4 + v * 1.6) * (3.5 + smoothedBass * 9);
-          const w2 = Math.cos(u * 6 - beatPhase * 1.8 + v * 2.2) * (2.0 + smoothedBass * 6);
-          const w3 = Math.sin(u * 8 + beatPhase * 3.0) * (1.2 + smoothedBass * 4);
-
-          let freqWarp = 0;
-          if (bins) {
-            // Симметричное распределение частот по 4 квадрантам
-            const quadU = Math.abs(Math.sin(u * 2));
-            const bIdx = Math.min(31, Math.floor(quadU * 28));
-            freqWarp = (bins[bIdx] / 255) * (4 + smoothedBass * 10);
-          }
-
+          const w1 = Math.sin(u4[p] + bp24 + v16) * amp1;
+          const w2 = Math.cos(u6[p] - bp18 + v22) * amp2;
+          const w3 = Math.sin(u8[p] + bp30) * amp3;
+          const freqWarp = hasBins ? bins[binIdx[p]] * freqScale : 0;
           const r = currentRadius + bandOffset + w1 + w2 + w3 + freqWarp;
-
-          // 3D-глубина для объёмного эффекта (четная гармоника 4 для симметрии)
-          const z = Math.cos(u * 4 + beatPhase * 1.4) * 12 + Math.sin(v * Math.PI) * 10;
+          const z = Math.cos(u4[p] + bp14) * 12 + zBand;
           const depthScale = 1.0 + (z / 120);
-
-          const px = cx + Math.cos(u) * r * depthScale;
-          const py = cy + Math.sin(u) * r * depthScale;
-
-          // Размер точки-частицы
-          const pSize = (0.9 + Math.cos(v * Math.PI) * 1.0) * depthScale * (1 + smoothedBass * 0.22);
-
-          // Рисуем точку сетки
+          const radialScale = r * depthScale;
+          const px = cx + cosU[p] * radialScale;
+          const py = cy + sinU[p] * radialScale;
+          const pSize = pBase * depthScale;
           aCtx.fillRect(px - pSize * 0.5, py - pSize * 0.5, pSize, pSize);
         }
       }
 
       // Г. Отрисовка флюидных монохромных частиц-искр (Blooming Sparks)
       aCtx.save();
-      aCtx.shadowBlur = 6;
-      aCtx.shadowColor = `rgb(${rgb})`;
+      aCtx.globalAlpha = meshGlobalAlpha;
+      const dt60 = dt * 60;
+      const sparkStep = smoothedBass * 0.007;
       for (let i = 0; i < particles.length; i++) {
         const pt = particles[i];
-        if (!reduce.matches) pt.angle += pt.angularVel + (smoothedBass * 0.007);
+        if (!reduce.matches) pt.angle += (pt.angularVel + sparkStep) * dt60;
 
         // Импульс от баса: частицы взрываются наружу
         if (smoothedBass > 0.18) {
@@ -251,32 +297,34 @@ export function makeVisualizer(auraCanvas, legacySpectrum = null, legacySleeve =
         }
 
         pt.dist += pt.radialVel;
-        pt.radialVel *= 0.90; // затухание скорости
+        pt.radialVel *= 0.90;
 
-        // Мягкое притяжение к текущему радиусу кольца
         const targetD = currentRadius + pt.baseOffset;
         pt.dist += (targetD - pt.dist) * 0.08;
 
-        const px = cx + Math.cos(pt.angle) * pt.dist;
-        const py = cy + Math.sin(pt.angle) * pt.dist;
+        const cosA = Math.cos(pt.angle);
+        const sinA = Math.sin(pt.angle);
+        const px = cx + cosA * pt.dist;
+        const py = cy + sinA * pt.dist;
 
         const pAlpha = Math.min(1.0, pt.alpha * (0.65 + smoothedBass * 0.65));
-        aCtx.globalAlpha = (0.25 + visualVolume * 0.75) * (0.55 + intensity * 0.45);
+        const rDot = pt.size * (1 + smoothedBass * 0.35);
+        aCtx.fillStyle = `rgba(${rgb}, ${pAlpha * 0.24})`;
+        aCtx.beginPath();
+        aCtx.arc(px, py, rDot * 2.1, 0, TWO_PI);
+        aCtx.fill();
         aCtx.fillStyle = `rgba(${rgb}, ${pAlpha})`;
         aCtx.beginPath();
-        aCtx.arc(px, py, pt.size * (1 + smoothedBass * 0.35), 0, Math.PI * 2);
+        aCtx.arc(px, py, rDot, 0, TWO_PI);
         aCtx.fill();
 
-        // Небольшой лучевой хвост при сильном басе
         if (smoothedBass > 0.38 && pt.dist > currentRadius + 5) {
           const tailLen = 3 + smoothedBass * 8;
-          const tx = px + Math.cos(pt.angle) * tailLen;
-          const ty = py + Math.sin(pt.angle) * tailLen;
           aCtx.strokeStyle = `rgba(${rgb}, ${pAlpha * 0.55})`;
           aCtx.lineWidth = 0.8;
           aCtx.beginPath();
           aCtx.moveTo(px, py);
-          aCtx.lineTo(tx, ty);
+          aCtx.lineTo(px + cosA * tailLen, py + sinA * tailLen);
           aCtx.stroke();
         }
       }

@@ -1,12 +1,14 @@
-import {createAppearance} from "./appearance.js?v=31";
-import {API_BASE, PLAYER_USER_ID, checkPlayerAccess, fetchPlayerAudio, playerHeaders} from "./player-access.js?v=31";
-import {appendWaveBatch, discoveryContext, waveProgress, WAVE_MIN_TRACKS, WAVE_BATCH_SIZE, buildPersonalizedBatch, recordWaveCompletion, replaceWaveTail, shuffleUpcoming as shuffleQueue} from "./wave-engine.js?v=31";
-import {makeVisualizer} from "./visualizer.js?v=31";
-import {mergeLibrary, decodeHandoff, createLibraryStore} from "./library-storage.js?v=31";
+import {rankSearch, telegramQuery, flipLayout} from "./search.js?v=35";
+import {createAppearance} from "./appearance.js?v=35";
+import {API_BASE, PLAYER_USER_ID, checkPlayerAccess, fetchPlayerAudio, playerHeaders} from "./player-access.js?v=35";
+import {appendWaveBatch, discoveryContext, waveProgress, waveRecentKey, WAVE_MIN_TRACKS, WAVE_BATCH_SIZE, buildPersonalizedBatch, recordWaveCompletion, replaceWaveTail, shuffleUpcoming as shuffleQueue} from "./wave-engine.js?v=35";
+import {makeVisualizer} from "./visualizer.js?v=35";
+import {mergeLibrary, decodeHandoff, createLibraryStore} from "./library-storage.js?v=35";
 
 const el = id => document.getElementById(id);
 const tg = window.Telegram?.WebApp;
 const uid = tg?.initDataUnsafe?.user?.id || PLAYER_USER_ID || 0;
+const haptic = (style = "light") => { try { tg?.HapticFeedback?.impactOccurred?.(style); } catch (_) {} };
 const USE_BOT_API = document.documentElement.dataset.botApi === "true" || Boolean(API_BASE);
 const audio = el("audio");
 const auraCanvas = el("aura-canvas");
@@ -33,6 +35,8 @@ async function validateAccess() {
       : result.reason === "telegram" || result.reason === "expired" ? "Откройте новую ссылку через /wave в нашем боте — пропуск отсутствует или истёк."
       : "Сейчас не удалось проверить доступ. Повторите попытку немного позже.";
     if (!accessGranted) {
+      ++currentSessionId;
+      ++revision;
       stopCurrentAudio(false);
       audioBufferCache.clear();
       document.body.classList.remove("playing");
@@ -206,12 +210,86 @@ let audioCtx = null;
 let masterGain = null;
 let mediaElementSource = null;
 let analyser = null;
+let eqLow = null;
+let eqMid = null;
+let eqHigh = null;
+let compressor = null;
 let currentVolume = 1.0;
+
+const SOUND_PRESETS = {
+  studio: [0, 0, 0],
+  bass: [6.5, -0.5, 1.5],
+  night: [2.5, -2, -3.5],
+  vocal: [-2, 4.5, 2],
+  club: [5, -1.5, 4.5],
+};
+const SOUND_MODE_KEY = "pr1zrak_sound_mode";
+const SOUND_LABELS = {
+  studio: "Студия (чистый)",
+  bass: "Бас+",
+  night: "Ночной",
+  vocal: "Вокал",
+  club: "Клуб 3D",
+};
+let currentSoundMode = (() => {
+  try {
+    const saved = localStorage.getItem(SOUND_MODE_KEY) || "studio";
+    return Object.prototype.hasOwnProperty.call(SOUND_PRESETS, saved) ? saved : "studio";
+  } catch (_) { return "studio"; }
+})();
+
+function getAudioEntryNode() {
+  return eqLow || masterGain;
+}
+
+function applyEffectiveVolume(vol) {
+  const safe = Math.max(0, Math.min(1, Number(vol) || 0));
+  audio.volume = mediaElementSource ? 1 : safe;
+  if (masterGain && audioCtx) {
+    masterGain.gain.setTargetAtTime(safe, audioCtx.currentTime, 0.04);
+  }
+  visualizer.setVolume(safe);
+}
+
+function applySoundMode(mode, persist = true) {
+  const next = Object.prototype.hasOwnProperty.call(SOUND_PRESETS, mode) ? mode : "studio";
+  currentSoundMode = next;
+  if (persist) {
+    try { localStorage.setItem(SOUND_MODE_KEY, next); } catch (_) {}
+  }
+  const selectEl = el("sound-mode");
+  if (selectEl && selectEl.value !== next) selectEl.value = next;
+  const [low, mid, high] = SOUND_PRESETS[next];
+  if (audioCtx && eqLow && eqMid && eqHigh) {
+    const now = audioCtx.currentTime;
+    eqLow.gain.setTargetAtTime(low, now, 0.05);
+    eqMid.gain.setTargetAtTime(mid, now, 0.05);
+    eqHigh.gain.setTargetAtTime(high, now, 0.05);
+  }
+}
 
 function ensureAudioContext() {
   if (!audioCtx && AudioContextClass) {
     try {
       audioCtx = new AudioContextClass();
+      eqLow = audioCtx.createBiquadFilter();
+      eqLow.type = "lowshelf";
+      eqLow.frequency.value = 95;
+
+      eqMid = audioCtx.createBiquadFilter();
+      eqMid.type = "peaking";
+      eqMid.frequency.value = 1400;
+      eqMid.Q.value = 1.1;
+
+      eqHigh = audioCtx.createBiquadFilter();
+      eqHigh.type = "highshelf";
+      eqHigh.frequency.value = 7500;
+
+      compressor = audioCtx.createDynamicsCompressor();
+      compressor.threshold.value = -4;
+      compressor.knee.value = 12;
+      compressor.ratio.value = 4;
+
       masterGain = audioCtx.createGain();
       masterGain.gain.setValueAtTime(currentVolume, audioCtx.currentTime);
 
@@ -219,11 +297,17 @@ function ensureAudioContext() {
       analyser.fftSize = 256;
       analyser.smoothingTimeConstant = 0.8;
 
+      eqLow.connect(eqMid);
+      eqMid.connect(eqHigh);
+      eqHigh.connect(compressor);
+      compressor.connect(masterGain);
       masterGain.connect(analyser);
       analyser.connect(audioCtx.destination);
+      applySoundMode(currentSoundMode, false);
+
       audio.crossOrigin = "anonymous";
       mediaElementSource = audioCtx.createMediaElementSource(audio);
-      mediaElementSource.connect(masterGain);
+      mediaElementSource.connect(eqLow);
 
       visualizer.start(audioCtx, analyser);
     } catch (_) {}
@@ -282,7 +366,7 @@ class ProceduralSynth {
     gain.gain.setValueAtTime(1.0, time);
     gain.gain.exponentialRampToValueAtTime(0.001, time + 0.40);
     osc.connect(gain);
-    gain.connect(masterGain);
+    gain.connect(getAudioEntryNode());
     osc.start(time);
     osc.stop(time + 0.42);
   }
@@ -303,7 +387,7 @@ class ProceduralSynth {
     gain.gain.exponentialRampToValueAtTime(0.01, time + 0.14);
     noise.connect(filter);
     filter.connect(gain);
-    gain.connect(masterGain);
+    gain.connect(getAudioEntryNode());
     noise.start(time);
     noise.stop(time + 0.15);
   }
@@ -317,7 +401,7 @@ class ProceduralSynth {
     gain.gain.setValueAtTime(0.28, time);
     gain.gain.exponentialRampToValueAtTime(0.001, time + 0.05);
     osc.connect(gain);
-    gain.connect(masterGain);
+    gain.connect(getAudioEntryNode());
     osc.start(time);
     osc.stop(time + 0.06);
   }
@@ -335,7 +419,7 @@ class ProceduralSynth {
     gain.gain.exponentialRampToValueAtTime(0.01, time + duration);
     osc.connect(filter);
     filter.connect(gain);
-    gain.connect(masterGain);
+    gain.connect(getAudioEntryNode());
     osc.start(time);
     osc.stop(time + duration + 0.02);
   }
@@ -431,7 +515,11 @@ async function loadAudioBuffer(url) {
           reject(e);
         }
       });
-      audioBufferCache.set(url, decoded);
+      // A decoded stereo track can use tens of megabytes. Blob IDs never repeat.
+      if (accessGranted && !url.startsWith("blob:") && decoded.length * decoded.numberOfChannels * 4 <= 64 * 1024 ** 2) {
+        audioBufferCache.clear();
+        audioBufferCache.set(url, decoded);
+      }
       return decoded;
     } catch (_) {
       return null;
@@ -460,6 +548,16 @@ function stopCurrentAudio(keepPauseState = false) {
   if (!keepPauseState) {
     bufferPauseOffset = 0;
     currentDecodedBuffer = null;
+    if (objectURL) {
+      URL.revokeObjectURL(objectURL);
+      objectURL = null;
+    }
+    activeListenState = null;
+    document.body.classList.remove("playing");
+    visualizer.setPlaying(false);
+    updatePlayIcon(false);
+    setProgress(0);
+    el("time").textContent = el("time-total").textContent = "0:00";
   }
 
   // 2. Глушим HTML5 audio (при паузе сохраняем src для быстрого resumePlayback)
@@ -510,7 +608,7 @@ function playBufferSource(buffer, offset = 0, sessionId = currentSessionId) {
   try {
     source = ctx.createBufferSource();
     source.buffer = buffer;
-    source.connect(masterGain);
+    source.connect(getAudioEntryNode());
   } catch (_) {
     return false;
   }
@@ -564,6 +662,7 @@ const savedTrack = t => t && libraryTracks.find(saved =>
 let repeatMode = "off"; // "off" | "all" | "one"
 let isShuffle = false;
 const recentKey = `pr1zrak_recent_${uid}`;
+const historyKey = `pr1zrak_history_${uid}`;
 const recentPlayed = new Set((() => {
   try {
     const saved = JSON.parse(localStorage.getItem(recentKey) || "[]");
@@ -571,41 +670,100 @@ const recentPlayed = new Set((() => {
   } catch (_) { return []; }
 })());
 const listenedTracksKey = `pr1zrak_listened_tracks_${uid}`;
+const skippedTracksKey = `pr1zrak_skipped_tracks_${uid}`;
+const WAVE_LISTEN_CONFIRM_SEC = 20;
 const listenedTracks = (() => {
   try {
     const saved = JSON.parse(localStorage.getItem(listenedTracksKey) || "[]");
     return Array.isArray(saved) ? saved.slice(-50) : [];
   } catch (_) { return []; }
 })();
+const skippedTracks = (() => {
+  try {
+    const saved = JSON.parse(localStorage.getItem(skippedTracksKey) || "[]");
+    return Array.isArray(saved) ? saved.slice(-30) : [];
+  } catch (_) { return []; }
+})();
+let activeListenState = null;
+
 function markRecentPlayed(trackOrId) {
   const id = typeof trackOrId === "object" ? trackOrId?.id : trackOrId;
   if (!id) return;
   recentPlayed.delete(id);
   recentPlayed.add(id);
+  if (typeof trackOrId === "object" && trackOrId.artist && trackOrId.title) {
+    const key = waveRecentKey(trackOrId);
+    recentPlayed.delete(key);
+    recentPlayed.add(key);
+  }
   while (recentPlayed.size > 200) {
     recentPlayed.delete(recentPlayed.values().next().value);
   }
   try { localStorage.setItem(recentKey, JSON.stringify([...recentPlayed])); } catch (_) {}
-  if (typeof trackOrId === "object" && trackOrId?.artist && trackOrId?.title) {
-    const key = trackKey(trackOrId);
-    const existingIdx = listenedTracks.findIndex(item => trackKey(item) === key);
-    if (existingIdx >= 0) listenedTracks.splice(existingIdx, 1);
-    listenedTracks.push({artist: trackOrId.artist, title: trackOrId.title});
-    if (listenedTracks.length > 50) listenedTracks.splice(0, listenedTracks.length - 50);
-    try { localStorage.setItem(listenedTracksKey, JSON.stringify(listenedTracks)); } catch (_) {}
+}
+
+function unskipTrack(track) {
+  if (!track?.artist || !track?.title) return;
+  const key = trackKey(track);
+  const idx = skippedTracks.findIndex(item => trackKey(item) === key);
+  if (idx >= 0) {
+    skippedTracks.splice(idx, 1);
+    try { localStorage.setItem(skippedTracksKey, JSON.stringify(skippedTracks)); } catch (_) {}
   }
+}
+
+function recordTrackSkip(track) {
+  if (!track?.artist || !track?.title) return;
+  const key = trackKey(track);
+  const idx = skippedTracks.findIndex(item => trackKey(item) === key);
+  if (idx >= 0) skippedTracks.splice(idx, 1);
+  skippedTracks.push({artist: track.artist, title: track.title});
+  if (skippedTracks.length > 30) skippedTracks.splice(0, skippedTracks.length - 30);
+  try { localStorage.setItem(skippedTracksKey, JSON.stringify(skippedTracks)); } catch (_) {}
+}
+
+function recordTrackListen(track) {
+  if (!track?.artist || !track?.title) return;
+  unskipTrack(track);
+  const key = trackKey(track);
+  const existingIdx = listenedTracks.findIndex(item => trackKey(item) === key);
+  if (existingIdx >= 0) listenedTracks.splice(existingIdx, 1);
+  listenedTracks.push({artist: track.artist, title: track.title});
+  if (listenedTracks.length > 50) listenedTracks.splice(0, listenedTracks.length - 50);
+  try { localStorage.setItem(listenedTracksKey, JSON.stringify(listenedTracks)); } catch (_) {}
+  try {
+    if (track.id) {
+      const historyStr = localStorage.getItem(historyKey);
+      const history = historyStr ? JSON.parse(historyStr) : [];
+      if (!history.includes(track.id)) {
+        history.push(track.id);
+        if (history.length > 50) history.shift();
+        localStorage.setItem(historyKey, JSON.stringify(history));
+      }
+    }
+  } catch (_) {}
+  waveContext();
+  const listenedId = catalogId(track);
+  if (listenedId) api("listen", {method: "POST", body: JSON.stringify({id: listenedId})}).catch(() => {});
+}
+
+function confirmActiveListen(state = activeListenState) {
+  if (!state || state.confirmed) return;
+  state.confirmed = true;
+  if (activeListenState === state) activeListenState = null;
+  recordTrackListen(state.track);
 }
 const knownWaveTracks = new Map([...SEED_CATALOG, ...SEARCH_RELEASES].map(t => [t.id, t]));
 function waveContext() {
   let history = [];
-  try { history = JSON.parse(localStorage.getItem("pr1zrak_history") || "[]"); } catch (_) {}
+  try { history = JSON.parse(localStorage.getItem(historyKey) || "[]"); } catch (_) {}
   if (!Array.isArray(history)) history = [];
   for (const t of [...tracks, ...libraryTracks]) knownWaveTracks.set(t.id, t);
   const context = discoveryContext([...knownWaveTracks.values()], history, recentPlayed, liked);
   try {
-    const saved = JSON.parse(localStorage.getItem("pr1zrak_listened_artists") || "[]");
+    const saved = JSON.parse(localStorage.getItem(`pr1zrak_listened_artists_${uid}`) || "[]");
     if (Array.isArray(saved)) for (const artist of saved) context.artists.add(artist);
-    if (context.ids.size) localStorage.setItem("pr1zrak_listened_artists", JSON.stringify([...context.artists]));
+    if (context.ids.size) localStorage.setItem(`pr1zrak_listened_artists_${uid}`, JSON.stringify([...context.artists]));
   } catch (_) {}
   return context;
 }
@@ -667,6 +825,8 @@ function showError(e) {
 }
 
 function updatePlayIcon(isPlaying) {
+  auraWrapper.setAttribute("aria-label", isPlaying ? "Пауза" : "Воспроизвести");
+  el("play").title = isPlaying ? "Пауза" : "Воспроизвести";
   const icon = el("play-icon");
   if (!icon) return;
   if (isPlaying) {
@@ -786,13 +946,21 @@ async function refreshLibrary() {
     if (!response) return;
     const profile = await response.json();
     if (version !== libraryRevision || activeDrag || removingTracks) return;
-    const tracksFromBot = profile.tracks.map(track => ({...track, fromBotProfile: true}));
+    if (!Array.isArray(profile?.tracks)) return;
+    const tracksFromBot = profile.tracks.filter(t => t && typeof t.artist === "string" && typeof t.title === "string").map(track => ({...track, fromBotProfile: true}));
     const keys = new Set(tracksFromBot.map(trackKey));
     const previous = libraryTracks.filter(track => !track.fromBotProfile || keys.has(trackKey(track)));
-    const pending = localStorage.getItem(pendingOrderKey);
-    const order = pending ? JSON.parse(pending) : profile.order;
+    let pending, order;
+    try {
+      pending = localStorage.getItem(pendingOrderKey);
+      order = pending && JSON.parse(pending);
+    } catch (_) { order = null; }
+    if (!Array.isArray(order)) {
+      pending = null;
+      order = Array.isArray(profile.order) ? profile.order : [];
+    }
     const items = orderLibrary(mergeLibrary(previous, tracksFromBot), order);
-    localStorage.setItem(orderKey, JSON.stringify(order));
+    try { localStorage.setItem(orderKey, JSON.stringify(order)); } catch (_) {}
     if (JSON.stringify(items) !== JSON.stringify(libraryTracks)) updateLibrary(items);
     if (pending) saveProfileOrder(pending);
   })();
@@ -994,7 +1162,21 @@ function render() {
   el("list-title").hidden = locked;
   if (el("wave-refresh")) el("wave-refresh").hidden = list !== "wave" || locked;
   const t = current();
-  appearance.setCover(t?.cover_url || DEFAULT_COVER);
+  const art = t?.cover_url || DEFAULT_COVER;
+  appearance.setCover(art);
+  const cover = el("disc-cover");
+  if (cover.dataset.url !== art) {
+    cover.dataset.url = art;
+    cover.hidden = true;
+    cover.removeAttribute("src");
+    if (art !== DEFAULT_COVER && /^https:\/\//i.test(art)) {
+      cover.onload = () => { cover.hidden = false; };
+      cover.onerror = () => { cover.hidden = true; };
+      cover.src = art;
+    }
+  }
+  for (const id of ["play","download-tg","seek","prev","next"]) el(id).disabled = !t;
+  if (!isBufferPlaying && !audio.getAttribute("src")) el("time-total").textContent = clock(t?.duration_sec || 0);
   el("like").disabled = !t;
   el("title").textContent = t ? t.title : (list === "favorites" ? "Мои треки" : "ПРИЗРАК");
   el("artist").textContent = t ? t.artist : (list === "favorites" ? "Любимая музыка" : "PR1ZRAK Sound");
@@ -1005,6 +1187,7 @@ function render() {
 
   updateRepeatIcon(repeatMode);
   updateShuffleIcon(isShuffle);
+  updateMediaSession(t);
 
   const queueEl = el("queue");
   queueEl.innerHTML = "";
@@ -1031,7 +1214,11 @@ function render() {
 
     const infoSpan = document.createElement("span");
     infoSpan.className = "track-info-btn";
-    infoSpan.textContent = (i === index ? "• " : "") + `${track.artist} — ${track.title}`;
+    const song = document.createElement("strong");
+    const artist = document.createElement("small");
+    song.textContent = track.title;
+    artist.textContent = track.artist;
+    infoSpan.append(song, artist);
     infoSpan.setAttribute("aria-label", li.title);
 
     const trackDur = document.createElement("span");
@@ -1072,7 +1259,15 @@ function render() {
       more.setAttribute("aria-controls", "track-menu");
       more.setAttribute("aria-expanded", "false");
       more.onclick = event => { event.stopPropagation(); openTrackMenu(track, more); };
-      li.append(infoSpan, trackDur, more);
+      if (i === index) {
+        const eq = document.createElement("span");
+        eq.className = "eq-bars";
+        eq.setAttribute("aria-hidden", "true");
+        eq.append(document.createElement("i"), document.createElement("i"), document.createElement("i"));
+        li.append(eq, infoSpan, trackDur, more);
+      } else {
+        li.append(infoSpan, trackDur, more);
+      }
       li.onclick = () => play(i).catch(showError);
       li.onkeydown = event => {
         if (event.target === li && ["Enter", " "].includes(event.key)) {
@@ -1087,6 +1282,9 @@ function render() {
 }
 
 const WAVE_QUEUE_SIZE = WAVE_BATCH_SIZE || 20;
+const SEED_TRACK_LIST = [...SEED_CATALOG, ...SEARCH_RELEASES].map(t => ({...t, isSeed: true}));
+const unavailableWaveIds = new Set();
+let refillPromise = null;
 
 function attachTrackAudio(track) {
   if (!track) return track;
@@ -1095,42 +1293,77 @@ function attachTrackAudio(track) {
 }
 
 function waveCatalog() {
-  return [...SEED_CATALOG, ...SEARCH_RELEASES, ...libraryTracks].map(attachTrackAudio);
+  return [...SEED_TRACK_LIST, ...libraryTracks]
+    .filter(track => !unavailableWaveIds.has(track.id))
+    .map(attachTrackAudio);
+}
+
+function sanitizeWaveMeta(value) {
+  return String(value || "").replace(/[\p{C}]+/gu, " ").trim().slice(0, 200);
+}
+
+function sanitizeWavePairs(items, limit) {
+  const out = [];
+  for (const item of items.slice(-limit)) {
+    const artist = sanitizeWaveMeta(item?.artist);
+    const title = sanitizeWaveMeta(item?.title);
+    if (artist || title) out.push({artist, title});
+  }
+  return out;
 }
 
 async function fetchRemoteWave(limit = WAVE_QUEUE_SIZE, excludedTracks = [], softRecentIds = []) {
   if (!USE_BOT_API) return [];
-  const mergedRecent = [...new Set([...recentPlayed, ...softRecentIds])];
+  const mergedRecent = [...new Set([...recentPlayed, ...softRecentIds]
+    .map(sanitizeWaveMeta).filter(id => id && !id.startsWith("song:")))].slice(-200);
   const res = await api(`wave/${uid}?limit=${limit}`, {
     method: "POST",
     body: JSON.stringify({
       limit,
-      library: libraryTracks.map(t => ({artist: t.artist, title: t.title})),
-      listened: listenedTracks.slice(-50),
+      library: sanitizeWavePairs(libraryTracks, 150),
+      listened: sanitizeWavePairs(listenedTracks, 50),
+      skipped: sanitizeWavePairs(skippedTracks, 30),
       recent: mergedRecent,
-      exclude: excludedTracks.map(t => t?.id).filter(Boolean),
+      exclude: [...new Set([...excludedTracks.map(t => t?.id), ...unavailableWaveIds])]
+        .map(sanitizeWaveMeta).filter(Boolean).slice(0, 100),
     }),
   });
   if (!res || !res.ok) return [];
-  const rows = await res.json();
-  return Array.isArray(rows) ? rows.map(attachTrackAudio).filter(t => t && t.audio_url) : [];
+  const rows = await res.json().catch(() => []);
+  return Array.isArray(rows)
+    ? rows.map(attachTrackAudio).filter(t => t?.audio_url && !unavailableWaveIds.has(t.id))
+    : [];
 }
 
 async function refill(refreshTaste = false) {
-  if (list !== "wave" || (!refreshTaste && tracks.length - index > 5) || refilling) return;
+  if (list !== "wave") return;
+  if (!refreshTaste && tracks.length - index > 5) return;
+  if (refilling) {
+    if (!refreshTaste || !refillPromise) return;
+    await refillPromise.catch(() => {});
+    if (list !== "wave") return;
+  }
   const r = revision;
   refilling = true;
+  const run = (async () => {
+    try {
+      const protectedTracks = refreshTaste ? tracks.slice(index, index + 3) : tracks.slice(index);
+      const remote = await fetchRemoteWave(WAVE_QUEUE_SIZE, protectedTracks);
+      if (r !== revision || list !== "wave") return;
+      const candidates = buildPersonalizedBatch([...remote, ...waveCatalog()], waveSession.library,
+        recentPlayed, protectedTracks, WAVE_QUEUE_SIZE, Math.random, listenedTracks, skippedTracks, unavailableWaveIds);
+      if (refreshTaste) replaceWaveTail(tracks, index, candidates);
+      else appendWaveBatch(tracks, index, candidates, recentPlayed);
+      render();
+    } finally {
+      if (r === revision) refilling = false;
+    }
+  })();
+  refillPromise = run;
   try {
-    const protectedTracks = refreshTaste ? tracks.slice(index, index + 3) : tracks.slice(index);
-    const remote = await fetchRemoteWave(WAVE_QUEUE_SIZE, protectedTracks);
-    if (r !== revision) return;
-    const candidates = buildPersonalizedBatch([...remote, ...waveCatalog()], waveSession.library,
-      recentPlayed, protectedTracks, WAVE_QUEUE_SIZE, Math.random, listenedTracks);
-    if (refreshTaste) replaceWaveTail(tracks, index, candidates);
-    else appendWaveBatch(tracks, index, candidates, recentPlayed);
-    render();
+    await run;
   } finally {
-    if (r === revision) refilling = false;
+    if (refillPromise === run) refillPromise = null;
   }
 }
 
@@ -1156,7 +1389,7 @@ async function refreshWaveQueue() {
     if (r !== revision || list !== "wave") return;
     const softRecent = new Set([...recentPlayed, ...previousTailIds]);
     const candidates = buildPersonalizedBatch([...remote, ...waveCatalog()], libraryTracks,
-      softRecent, protectedTracks, WAVE_QUEUE_SIZE, Math.random, listenedTracks);
+      softRecent, protectedTracks, WAVE_QUEUE_SIZE, Math.random, listenedTracks, skippedTracks, unavailableWaveIds);
     replaceWaveTail(tracks, index, candidates, 0);
     render();
     showToast("Волна обновлена под ваш вкус");
@@ -1166,6 +1399,12 @@ async function refreshWaveQueue() {
 }
 
 // Регулярный опрос таймера воспроизведения для плавного обновления ползунка и таймкодов
+function setProgress(value) {
+  const slider = el("seek");
+  slider.value = value;
+  slider.style.setProperty("--progress", slider.value + "%");
+}
+
 let progressTicker = null;
 function startProgressTicker(sessionId) {
   if (progressTicker) {
@@ -1180,10 +1419,15 @@ function startProgressTicker(sessionId) {
     }
     const cur = getCurrentPlaybackTime();
     const dur = getCurrentTotalDuration();
+    if (activeListenState && activeListenState.sessionId === sessionId && !activeListenState.confirmed) {
+      activeListenState.maxSeconds = Math.max(activeListenState.maxSeconds || 0, cur);
+      const confirmAt = dur > 0 ? Math.min(WAVE_LISTEN_CONFIRM_SEC, dur * 0.45) : WAVE_LISTEN_CONFIRM_SEC;
+      if (cur >= confirmAt) confirmActiveListen(activeListenState);
+    }
     if (dur > 0) {
       el("time").textContent = clock(cur);
       el("time-total").textContent = clock(dur);
-      el("seek").value = Math.min(100, (100 * cur) / dur);
+      setProgress(Math.min(100, (100 * cur) / dur));
     }
   }, 250);
 }
@@ -1196,15 +1440,34 @@ function stopProgressTicker() {
 }
 
 /* ────────────────── ВОСПРОИЗВЕДЕНИЕ ТРЕКА (СТРОГАЯ МОНОПОЛИЯ) ────────────────── */
-async function play(i) {
-  if (!await validateAccess()) return;
+async function play(i, unavailableBudget = 2) {
+  const prevState = activeListenState && !activeListenState.confirmed && list === "wave"
+    ? {
+        state: activeListenState,
+        elapsed: Math.max(activeListenState.maxSeconds || 0, getCurrentPlaybackTime()),
+        prevTrack: activeListenState.track,
+      }
+    : null;
+  const before = currentSessionId;
+  if (!await validateAccess() || before !== currentSessionId) return;
   if (!tracks || tracks.length === 0) return;
   if (!tracks[i]) {
     i = 0;
   }
+  if (prevState && prevState.state === activeListenState && !prevState.state.confirmed) {
+    if (prevState.prevTrack !== tracks[i]) {
+      if (prevState.elapsed < WAVE_LISTEN_CONFIRM_SEC) {
+        recordTrackSkip(prevState.prevTrack);
+      } else {
+        confirmActiveListen(prevState.state);
+      }
+      activeListenState = null;
+    }
+  }
   const sessionId = ++currentSessionId;
   index = i;
   const selected = tracks[i];
+  matches.hidden = true;
 
   // СТРОГАЯ МОНОПОЛИЯ: немедленно глушим абсолютно все звуки и ноды
   stopCurrentAudio(false);
@@ -1220,12 +1483,32 @@ async function play(i) {
 
   let streamSrc = resolveTrackAudio(selected);
   if (streamSrc && API_BASE && streamSrc.startsWith(API_BASE + "/api/")) {
-    const response = await fetchPlayerAudio(streamSrc);
-    if (!response.ok) { await validateAccess(); return; }
-    const blob = await response.blob();
-    if (sessionId !== currentSessionId) return;
-    if (objectURL) URL.revokeObjectURL(objectURL);
-    streamSrc = objectURL = URL.createObjectURL(blob);
+    try {
+      const response = await fetchPlayerAudio(streamSrc);
+      if (sessionId !== currentSessionId) return;
+      if (!response.ok) {
+        if (response.status === 404 && list === "wave") {
+          unavailableWaveIds.add(selected.id);
+          if (unavailableBudget > 0 && tracks[i + 1]) return play(i + 1, unavailableBudget - 1);
+        }
+        const access = response.status === 403 ? await response.json().catch(() => ({})) : {};
+        if (sessionId !== currentSessionId) return;
+        el("status").textContent = access.error === "onboarding_required"
+          ? "Откройте бот и проверьте подписку на канал."
+          : [401, 403].includes(response.status) ? "Обновите ссылку на плеер командой /wave в боте."
+          : response.status === 404 ? "Запись недоступна. Попробуйте другой трек."
+          : "Сервер аудио временно недоступен. Нажмите ▶, чтобы повторить.";
+        return;
+      }
+      const blob = await response.blob();
+      if (sessionId !== currentSessionId) return;
+      if (objectURL) URL.revokeObjectURL(objectURL);
+      streamSrc = objectURL = URL.createObjectURL(blob);
+    } catch (_) {
+      if (sessionId === currentSessionId)
+        el("status").textContent = "Не удалось связаться с сервером аудио. Повторите или откройте плеер заново через /wave.";
+      return;
+    }
   } else if (!streamSrc && USE_BOT_API && selected?.id) {
     try {
       const res = await api("audio/" + selected.id);
@@ -1302,30 +1585,26 @@ async function play(i) {
   updatePlayIcon(true);
   visualizer.setPlaying(true, getCurrentPlaybackTime);
   startProgressTicker(sessionId);
+  updateMediaSession(selected);
+  haptic("light");
 
-  // Анти-повтор: фиксация недавних треков
+  activeListenState = selected ? {sessionId, track: selected, confirmed: false, maxSeconds: 0} : null;
+
+  // Анти-повтор: фиксация ID (зачёт прослушивания в профиль — через 20с или в конце трека)
   if (selected && selected.id) {
     markRecentPlayed(selected);
   }
-
-  // Запись в историю прослушиваний для персонализации Волны
-  try {
-    const historyStr = localStorage.getItem("pr1zrak_history");
-    const history = historyStr ? JSON.parse(historyStr) : [];
-    if (!history.includes(selected.id)) {
-      history.push(selected.id);
-      if (history.length > 50) history.shift();
-      localStorage.setItem("pr1zrak_history", JSON.stringify(history));
-    }
-  } catch (_) {}
-  waveContext();
-
-  const listenedId = catalogId(selected);
-  if (listenedId) api("listen", {method: "POST", body: JSON.stringify({id: listenedId})});
   refill().catch(() => {});
 }
 
 function handleTrackEnd() {
+  if (activeListenState && activeListenState.sessionId === currentSessionId) {
+    confirmActiveListen(activeListenState);
+  }
+  if (sleepUntil === "end" || (sleepUntil && Date.now() >= sleepUntil)) {
+    finishSleep(true);
+    return;
+  }
   if (list === "wave" && lastCompletedWaveSession !== currentSessionId) {
     lastCompletedWaveSession = currentSessionId;
     if (recordWaveCompletion(waveSession, libraryTracks)) {
@@ -1355,6 +1634,7 @@ function handleTrackEnd() {
         play(index + 1).catch(showError);
       } else {
         pausePlayback();
+        el("status").textContent = "Подходящие треки в очереди закончились. Попробуйте обновить Волну.";
       }
     }).catch(() => {
       if (sessionId === currentSessionId) pausePlayback();
@@ -1362,7 +1642,7 @@ function handleTrackEnd() {
   } else {
     // Окончание списка воспроизведения
     pausePlayback();
-    el("seek").value = 0;
+    setProgress(0);
     el("time").textContent = "0:00";
   }
 }
@@ -1375,17 +1655,21 @@ function pausePlayback() {
   document.body.classList.remove("playing");
   updatePlayIcon(false);
   visualizer.setPlaying(false);
+  updateMediaSession(current());
 }
 
 function resumePlayback() {
   unlockAudioEngine();
+  haptic("light");
   const sessionId = ++currentSessionId;
+  if (activeListenState) activeListenState.sessionId = sessionId;
   if (currentDecodedBuffer && bufferPauseOffset >= 0) {
     playBufferSource(currentDecodedBuffer, bufferPauseOffset, sessionId);
     document.body.classList.add("playing");
     updatePlayIcon(true);
     visualizer.setPlaying(true, getCurrentPlaybackTime);
     startProgressTicker(sessionId);
+    updateMediaSession(current());
   } else if (audio.getAttribute("src")) {
     audio.onended = () => {
       if (sessionId === currentSessionId) {
@@ -1399,6 +1683,7 @@ function resumePlayback() {
       updatePlayIcon(true);
       visualizer.setPlaying(true, getCurrentPlaybackTime);
       startProgressTicker(sessionId);
+      updateMediaSession(current());
     }).catch(() => {
       if (sessionId === currentSessionId) play(index).catch(showError);
     });
@@ -1415,12 +1700,129 @@ function togglePlayPause() {
   }
 }
 
+function updateMediaSession(track) {
+  try {
+    if (!("mediaSession" in navigator)) return;
+    navigator.mediaSession.playbackState = document.body.classList.contains("playing") ? "playing" : "paused";
+    if (!track) return;
+    if (typeof MediaMetadata !== "undefined") {
+      const art = track.cover_url && /^https:\/\//i.test(track.cover_url) ? track.cover_url : DEFAULT_COVER;
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: track.title || "ПРИЗРАК",
+        artist: track.artist || "PR1ZRAK Sound",
+        artwork: art ? [{src: art, sizes: "512x512", type: "image/png"}] : [],
+      });
+    }
+    if (!updateMediaSession._bound) {
+      updateMediaSession._bound = true;
+      navigator.mediaSession.setActionHandler("play", () => { if (!document.body.classList.contains("playing")) resumePlayback(); });
+      navigator.mediaSession.setActionHandler("pause", () => { if (document.body.classList.contains("playing")) pausePlayback(); });
+      navigator.mediaSession.setActionHandler("previoustrack", () => el("prev")?.click());
+      navigator.mediaSession.setActionHandler("nexttrack", () => el("next")?.click());
+      navigator.mediaSession.setActionHandler("seekto", details => {
+        const dur = getCurrentTotalDuration();
+        if (dur > 0 && Number.isFinite(details?.seekTime)) {
+          const pct = Math.max(0, Math.min(100, (details.seekTime / dur) * 100));
+          const seekEl = el("seek");
+          if (seekEl) {
+            seekEl.value = pct;
+            seekEl.dispatchEvent(new Event("input"));
+          }
+        }
+      });
+    }
+  } catch (_) {}
+}
+
+let sleepUntil = null, sleepInterval = null;
+const timer = el("timer");
+function finishSleep(ended = false) {
+  clearInterval(sleepInterval);
+  sleepUntil = null;
+  el("sleep-left").textContent = "";
+  el("sleep").classList.remove("active");
+  if (ended) {
+    ++currentSessionId;
+    stopCurrentAudio();
+  } else {
+    pausePlayback();
+  }
+  applyEffectiveVolume(currentVolume);
+  showToast("Таймер сна · музыка остановлена");
+}
+function checkSleep() {
+  if (!sleepUntil || sleepUntil === "end") return;
+  const left = sleepUntil - Date.now();
+  if (left <= 0) {
+    finishSleep();
+  } else {
+    el("sleep-left").textContent = Math.ceil(left / 60000) + " мин";
+    if (left <= 8000 && document.body.classList.contains("playing")) {
+      applyEffectiveVolume(currentVolume * (left / 8000));
+    }
+  }
+}
+el("sleep").onclick = () => {
+  timer.returnValue = "cancel";
+  timer.querySelector('[value=off]').hidden = !sleepUntil;
+  timer.showModal();
+};
+timer.addEventListener("close", () => {
+  const choice = timer.returnValue;
+  if (choice === "cancel") return;
+  clearInterval(sleepInterval);
+  sleepUntil = choice === "end" ? "end" : choice === "off" ? null : Date.now() + Number(choice) * 60000;
+  el("sleep").classList.toggle("active", Boolean(sleepUntil));
+  el("sleep-left").textContent = choice === "end" ? "До конца" : "";
+  if (typeof sleepUntil === "number") {
+    checkSleep();
+    sleepInterval = setInterval(checkSleep, 1000);
+  }
+  if (!sleepUntil) {
+    applyEffectiveVolume(currentVolume);
+    showToast("Таймер выключен");
+  }
+});
+document.addEventListener("visibilitychange", checkSleep);
+document.addEventListener("pointerdown", event => {
+  if (!event.target.closest(".appearance")) el("appearance-panel").open = false;
+});
+auraWrapper.addEventListener("keydown", e => {
+  if (["Enter"," "].includes(e.key)) {
+    e.preventDefault();
+    togglePlayPause();
+  }
+});
+let auraSwipeStart = null;
+let suppressAuraClick = false;
+auraWrapper?.addEventListener("pointerdown", e => {
+  auraSwipeStart = {x: e.clientX, y: e.clientY};
+});
+auraWrapper?.addEventListener("pointerup", e => {
+  if (!auraSwipeStart) return;
+  const dx = e.clientX - auraSwipeStart.x;
+  const dy = e.clientY - auraSwipeStart.y;
+  auraSwipeStart = null;
+  if (Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+    suppressAuraClick = true;
+    setTimeout(() => { suppressAuraClick = false; }, 120);
+    (dx < 0 ? el("next") : el("prev"))?.click();
+  }
+});
+auraWrapper?.addEventListener("pointercancel", () => { auraSwipeStart = null; });
 el("play").onclick = togglePlayPause;
-auraWrapper?.addEventListener("click", togglePlayPause);
+auraWrapper?.addEventListener("click", () => {
+  if (suppressAuraClick) { suppressAuraClick = false; return; }
+  togglePlayPause();
+});
 
 async function select(name, softRecentIds = []) {
+  if (name === "search") { searchInput.focus(); return; }
+  searchRequest?.abort();
+  el("matches").hidden = true;
   const r = ++revision;
   const sessionId = ++currentSessionId;
+  activeListenState = null;
   stopCurrentAudio(false);
 
   tracks = [];
@@ -1457,7 +1859,7 @@ async function select(name, softRecentIds = []) {
   }
 
   if (name === "wave" && !waveProgress(libraryTracks).unlocked) {
-    el("status").textContent = "Соберите 15 любимых треков, чтобы открыть Волну";
+    el("status").textContent = "";
     return;
   }
 
@@ -1467,7 +1869,7 @@ async function select(name, softRecentIds = []) {
 
   const effectiveRecent = softRecentIds.length ? new Set([...recentPlayed, ...softRecentIds]) : recentPlayed;
   const result = buildPersonalizedBatch([...remote, ...waveCatalog()], waveSession.library,
-    effectiveRecent, [], WAVE_QUEUE_SIZE, Math.random, listenedTracks);
+    effectiveRecent, [], WAVE_QUEUE_SIZE, Math.random, listenedTracks, skippedTracks, unavailableWaveIds);
 
   if (r !== revision || sessionId !== currentSessionId) return;
   tracks = result;
@@ -1480,12 +1882,12 @@ async function select(name, softRecentIds = []) {
   if (name === "favorites" && tracks.length === 0) {
     el("status").textContent = "В Моих треках пока пусто. Сохраняйте треки из бота или плеера.";
   } else {
-    el("status").textContent = tracks.length ? "Студийный звук • 320 kbps" : "Пока нет треков.";
+    el("status").textContent = tracks.length ? "" : "Пока нет треков.";
   }
 
   // Фоновая предзагрузка первых MP3 в буфер Web Audio
   const firstUrl = resolveTrackAudio(tracks[0]);
-  if (firstUrl) loadAudioBuffer(firstUrl).catch(() => {});
+  if (firstUrl && !(API_BASE && firstUrl.startsWith(API_BASE + "/api/"))) loadAudioBuffer(firstUrl).catch(() => {});
 }
 
 el("wave-refresh")?.addEventListener("click", () => refreshWaveQueue().catch(showError));
@@ -1502,6 +1904,7 @@ for (const b of document.querySelectorAll("[data-list]")) {
 
 el("next").onclick = () => {
   if (!tracks.length) return;
+  haptic("light");
   if (index + 1 < tracks.length) {
     play(index + 1).catch(showError);
   } else if (repeatMode === "all") {
@@ -1519,6 +1922,7 @@ el("next").onclick = () => {
 
 el("prev").onclick = () => {
   if (!tracks.length) return;
+  haptic("light");
   const curTime = getCurrentPlaybackTime();
   if (curTime > 3) {
     if (isBufferPlaying && currentDecodedBuffer) {
@@ -1532,6 +1936,7 @@ el("prev").onclick = () => {
     }
     el("time").textContent = "0:00";
     el("seek").value = 0;
+    setProgress(0);
     return;
   }
   if (index > 0) {
@@ -1571,11 +1976,13 @@ if (repeatBtn) {
 el("seek").oninput = e => {
   const dur = getCurrentTotalDuration();
   if (dur > 0) {
+    setProgress(e.target.value);
     const newPos = (dur * e.target.value) / 100;
     if (isBufferPlaying && currentDecodedBuffer) {
       playBufferSource(currentDecodedBuffer, newPos, currentSessionId);
-    } else if (audio.duration && !audio.paused) {
+    } else if (audio.duration && audio.getAttribute("src")) {
       audio.currentTime = newPos;
+      bufferPauseOffset = newPos;
     } else if (synth.isPlaying) {
       synth.currentTime = newPos;
     } else {
@@ -1611,123 +2018,233 @@ document.addEventListener("pointerdown", e => {
 });
 document.addEventListener("keydown", e => {
   if (e.key === "Escape") {
+    el("appearance-panel").open = false;
     document.querySelector(".top-volume").classList.remove("open");
     el("volume-toggle").setAttribute("aria-expanded", "false");
     if (document.activeElement === el("volume")) el("volume").blur();
+    if (el("search-history")) el("search-history").hidden = true;
+    return;
   }
+  if (e.target.closest("input, textarea, select, [contenteditable]") || document.querySelector("dialog[open]")) return;
+  if (e.code === "Space") {
+    e.preventDefault();
+    togglePlayPause();
+  } else if (e.key === "ArrowRight") {
+    e.preventDefault();
+    if (e.shiftKey) { el("next")?.click(); return; }
+    const dur = getCurrentTotalDuration();
+    if (dur > 0) {
+      const pct = Math.min(100, ((getCurrentPlaybackTime() + 5) / dur) * 100);
+      el("seek").value = pct;
+      el("seek").dispatchEvent(new Event("input"));
+    }
+  } else if (e.key === "ArrowLeft") {
+    e.preventDefault();
+    if (e.shiftKey) { el("prev")?.click(); return; }
+    const dur = getCurrentTotalDuration();
+    if (dur > 0) {
+      const pct = Math.max(0, ((getCurrentPlaybackTime() - 5) / dur) * 100);
+      el("seek").value = pct;
+      el("seek").dispatchEvent(new Event("input"));
+    }
+  } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+    e.preventDefault();
+    const nextPct = Math.max(0, Math.min(100, Number(el("volume").value) + (e.key === "ArrowUp" ? 5 : -5)));
+    el("volume").value = nextPct;
+    el("volume").dispatchEvent(new Event("input"));
+  } else if (e.code === "KeyM") {
+    e.preventDefault();
+    if (currentVolume > 0) {
+      el("volume").dataset.prevVol = String(Math.round(currentVolume * 100));
+      el("volume").value = 0;
+    } else {
+      el("volume").value = el("volume").dataset.prevVol || "100";
+    }
+    el("volume").dispatchEvent(new Event("input"));
+  } else if (e.code === "KeyL") {
+    e.preventDefault();
+    el("like")?.click();
+  }
+});
+
+const soundModeEl = el("sound-mode");
+if (soundModeEl) {
+  soundModeEl.value = currentSoundMode;
+  soundModeEl.addEventListener("change", () => {
+    applySoundMode(soundModeEl.value, true);
+    haptic("light");
+    showToast(`Звук: ${SOUND_LABELS[currentSoundMode] || currentSoundMode}`);
+  });
+}
+el("appearance-reset")?.addEventListener("click", () => {
+  applySoundMode("studio", false);
+  try { localStorage.removeItem(SOUND_MODE_KEY); } catch (_) {}
 });
 
 
 const searchInput = el("search-input");
 const searchBtn = el("search-btn");
-
-async function doSearch() {
-  const query = (searchInput?.value || "").trim();
-  if (!query) return;
-
-  const r = ++revision;
-  const sessionId = ++currentSessionId;
-  stopCurrentAudio(false);
-  document.body.classList.remove("playing");
-  updatePlayIcon(false);
-  visualizer.setPlaying(false);
-  el("seek").value = 0;
-  el("time").textContent = "0:00";
-  el("time-total").textContent = "0:00";
-
-  tracks = [];
-  index = 0;
-  list = "search";
-  refilling = false;
-  render();
-
-  el("status").textContent = "Ищу треки…";
-  const tabSearch = el("tab-search");
-  if (tabSearch) {
-    tabSearch.style.display = "";
-    tabSearch.setAttribute("aria-pressed", "true");
-  }
-  for (const b of document.querySelectorAll("[data-list]")) {
-    if (b !== tabSearch) b.setAttribute("aria-pressed", "false");
-  }
-
-  let resTracks = null;
-  const isGitHubPages = !USE_BOT_API;
-
-  if (!isGitHubPages) {
-    try {
-      const res = await api("search?q=" + encodeURIComponent(query));
-      if (res && res.ok) {
-        resTracks = await res.json();
-      }
-    } catch (_) {}
-  }
-
-  if (r !== revision || sessionId !== currentSessionId) return;
-
-  // 1. Поиск по локальным студийным трекам и спец-релизам
-  const words = query.toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
-  const localMatches = [...SEARCH_RELEASES, ...SEED_CATALOG].filter(t => {
-    const haystack = [t.artist, t.title, ...(t.aliases || [])].join(" ").toLowerCase();
-    const catalogWords = haystack.match(/[\p{L}\p{N}]+/gu) || [];
-    return words.length > 0 && words.every(term =>
-      catalogWords.some(word => word === term || (term.length >= 3 && word.startsWith(term)))
-    );
-  });
-
-  // 2. Глобальный поиск музыки по всему миру (любая песня) через открытый Music API с CORS
-  let globalTracks = [];
+const searchHistoryEl = el("search-history");
+const searchHistKey = `pr1zrak_search_hist_${uid}`;
+let searchHistory = (() => {
   try {
-    const itunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&entity=song&limit=30`;
-    const itRes = await fetch(itunesUrl);
-    if (itRes.ok) {
-      const itData = await itRes.json();
-      if (itData && itData.results && itData.results.length) {
-        globalTracks = itData.results
-          .filter(r => r.previewUrl)
-          .map(r => ({
-            id: "global-" + r.trackId,
-            artist: r.artistName || "Артист",
-            title: r.trackName || query,
-            is_preview: true,
-            full_duration_sec: Math.round((r.trackTimeMillis || 30000) / 1000),
-            duration_sec: 29,
-            cover_url: (r.artworkUrl100 || "").replace("100x100bb", "600x600bb") || DEFAULT_COVER,
-            audio_url: r.previewUrl
-          }));
-      }
-    }
-  } catch (_) {}
+    const saved = JSON.parse(localStorage.getItem(searchHistKey) || "[]");
+    return Array.isArray(saved) ? saved.filter(v => typeof v === "string" && v.trim()).slice(0, 5) : [];
+  } catch (_) { return []; }
+})();
 
-  if (r !== revision || sessionId !== currentSessionId) return;
-
-  // Объединяем: локальные студийные треки с наивысшим приоритетом + все результаты глобального поиска
-  const seen = new Set();
-  const merged = [];
-  for (const t of [...(resTracks || []), ...localMatches, ...libraryTracks.filter(t =>
-    words.every(w => `${t.artist} ${t.title}`.toLowerCase().includes(w))), ...globalTracks]) {
-    const key = (String(t.artist || "") + " - " + String(t.title || "")).trim().toLowerCase();
-    if (key && !seen.has(key)) {
-      seen.add(key);
-      merged.push(t);
-    }
-  }
-
-  tracks = merged;
-  render();
-  el("status").textContent = tracks.length ? "" : "В каталоге плеера ничего не найдено.";
-  const lt = el("list-title");
-  if (lt) lt.textContent = `Результаты поиска (${tracks.length})`;
+function saveSearchHistory(q) {
+  const cleanQ = String(q || "").trim();
+  if (!cleanQ) return;
+  searchHistory = [cleanQ, ...searchHistory.filter(x => x.toLowerCase() !== cleanQ.toLowerCase())].slice(0, 5);
+  try { localStorage.setItem(searchHistKey, JSON.stringify(searchHistory)); } catch (_) {}
 }
 
-searchBtn?.addEventListener("click", doSearch);
-searchInput?.addEventListener("keydown", e => {
-  if (e.key === "Enter") doSearch();
+function renderSearchHistory() {
+  if (!searchHistoryEl) return;
+  searchHistoryEl.replaceChildren();
+  if (searchInput.value.trim() || !searchHistory.length) {
+    searchHistoryEl.hidden = true;
+    return;
+  }
+  for (const q of searchHistory) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.textContent = q;
+    chip.onclick = () => {
+      searchInput.value = q;
+      searchHistoryEl.hidden = true;
+      doSearch().catch(showError);
+    };
+    searchHistoryEl.append(chip);
+  }
+  searchHistoryEl.hidden = false;
+}
+
+let searchRequest;
+const matches = el("matches");
+const localResults = () => [...libraryTracks, ...SEARCH_RELEASES, ...SEED_CATALOG];
+function showResults(results) {
+  matches.hidden = true;
+  if (searchHistoryEl) searchHistoryEl.hidden = true;
+  ++revision;
+  ++currentSessionId;
+  stopCurrentAudio();
+  tracks = results;
+  index = 0;
+  list = "search";
+  refilling = selectingTracks = false;
+  selectedTracks.clear();
+  el("tab-search").style.display = "";
+  for (const b of document.querySelectorAll("[data-list]")) {
+    b.setAttribute("aria-pressed", String(b.dataset.list === list));
+  }
+  el("list-title").textContent = `Результаты поиска (${tracks.length})`;
+  el("status").textContent = "";
+  render();
+}
+
+async function fetchSearchProviders(q, signal) {
+  const server = API_BASE ? api("search?q=" + encodeURIComponent(q), {signal})
+    .then(res => (res?.ok ? res.json().catch(() => null) : null)).catch(() => null) : null;
+  const previews = fetch("https://itunes.apple.com/search?term=" + encodeURIComponent(q) + "&entity=song&limit=30&country=RU",
+    {signal}).then(res => (res.ok ? res.json().catch(() => null) : null)).catch(() => null);
+  const [remote, data] = await Promise.all([server, previews]);
+  const remoteRows = Array.isArray(remote) ? remote.map(attachTrackAudio) : [];
+  const clips = Array.isArray(data?.results) ? data.results.filter(t => t?.trackId && /^https:\/\//i.test(t.previewUrl))
+    .map(t => ({
+      id: "global-" + t.trackId, artist: t.artistName || "Артист", title: t.trackName || q,
+      is_preview:true, full_duration_sec:Math.round((t.trackTimeMillis || 30000) / 1000), duration_sec:29,
+      cover_url:String(t.artworkUrl100 || "").replace("100x100bb","600x600bb") || DEFAULT_COVER,
+      audio_url:t.previewUrl
+    })) : [];
+  return {remote, data, combined: [...remoteRows, ...clips]};
+}
+
+async function doSearch() {
+  const query = searchInput.value.trim();
+  if (!/[\p{L}\p{N}]/u.test(query)) {
+    showToast("Введите название трека или имя артиста");
+    return;
+  }
+  searchRequest?.abort();
+  const request = searchRequest = new AbortController();
+  const timeout = setTimeout(() => request.abort(), 6000);
+  matches.hidden = true;
+  if (searchHistoryEl) searchHistoryEl.hidden = true;
+  const r = revision;
+  searchBtn.textContent = "Ищу…";
+  searchInput.blur();
+  const local = localResults();
+  let {remote, data, combined} = await fetchSearchProviders(query, request.signal);
+  if (request !== searchRequest) { clearTimeout(timeout); return; }
+  let results = rankSearch(query, local, combined);
+  if (!results.length) {
+    const flipped = flipLayout(query);
+    if (flipped && flipped.toLowerCase() !== query.toLowerCase()) {
+      const retry = await fetchSearchProviders(flipped, request.signal);
+      if (request !== searchRequest) { clearTimeout(timeout); return; }
+      results = rankSearch(flipped, local, retry.combined);
+      if (results.length) {
+        remote = retry.remote || remote;
+        data = retry.data || data;
+        showToast(`Показаны результаты для «${flipped}»`);
+      }
+    }
+  }
+  clearTimeout(timeout);
+  if (request !== searchRequest) return;
+  searchBtn.textContent = "Искать";
+  if (r !== revision || !accessGranted || searchInput.value.trim() !== query) return;
+  if (!results.length) {
+    showToast(!data && !remote ? "Поиск недоступен. Проверьте соединение." : "Ничего не найдено. Уточните название.");
+    return;
+  }
+  saveSearchHistory(query);
+  showResults(results);
+}
+
+searchInput.addEventListener("focus", renderSearchHistory);
+searchInput.addEventListener("input", () => {
+  searchRequest?.abort();
+  searchRequest = null;
+  searchBtn.textContent = "Искать";
+  matches.replaceChildren();
+  const q = searchInput.value.trim();
+  if (q) {
+    if (searchHistoryEl) searchHistoryEl.hidden = true;
+  } else {
+    renderSearchHistory();
+  }
+  const hits = q.length >= 2 ? rankSearch(q, localResults()).slice(0,4) : [];
+  for (const hit of hits) {
+    const button = document.createElement("button");
+    button.textContent = hit.artist + " — " + hit.title;
+    button.onclick = () => {
+      searchInput.value = hit.title;
+      showResults([hit, ...hits.filter(t => t !== hit)]);
+      play(0).catch(showError);
+    };
+    matches.append(button);
+  }
+  matches.hidden = !hits.length;
+});
+document.addEventListener("pointerdown", e => {
+  if (!e.target.closest(".search-bar, #matches, #search-history")) {
+    matches.hidden = true;
+    if (searchHistoryEl) searchHistoryEl.hidden = true;
+  }
+});
+searchBtn.addEventListener("click", doSearch);
+searchInput.addEventListener("keydown", e => {
+  if (e.key === "Escape") matches.hidden = true;
+  if (e.key === "Enter" && !e.isComposing) doSearch();
 });
 
 el("like").onclick = async () => {
   const t = current();
   if (!t) return;
+  haptic("medium");
   el("like").disabled = true;
   try {
     const saved = savedTrack(t);
@@ -1742,6 +2259,7 @@ el("like").onclick = async () => {
       throw Error("Не удалось сохранить трек на сервере");
     }
     const track = id && API_BASE ? {...t, fromBotProfile: true} : t;
+    unskipTrack(track);
     updateLibrary(mergeLibrary(libraryTracks, [track]));
     try { await libraryStore.save([track]); }
     catch (_) { showToast("Сохранено на устройстве. Синхронизация с Telegram ожидает подключения."); }
@@ -1832,30 +2350,12 @@ async function triggerDirectDownload(track = null) {
   }
 }
 
-function encodeTelegramTrackQuery(artist, title) {
-  const cleanArtist = (artist || "").split(/[&,/]| feat| ft\./i)[0].replace(/[#&?\\/|<>*:"~`]/g, " ").trim();
-  const cleanTitle = (title || "").replace(/[#&?\\/|<>*:"~`]/g, " ").trim();
-  let query = `${cleanArtist} ${cleanTitle}`.replace(/\s+/g, " ").trim();
-  if (!query) query = "музыка";
-
-  let b64 = "";
-  try {
-    const utf8Str = unescape(encodeURIComponent(query));
-    // 36 bytes in base64 is 48 chars + 'b_' = 50 chars <= 64 chars limit
-    const sliced = utf8Str.slice(0, 36);
-    b64 = btoa(sliced).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  } catch (_) {
-    b64 = query.replace(/[^a-zA-Z0-9]/g, "").slice(0, 40);
-  }
-  return "b_" + (b64 || "music");
-}
-
 function triggerTelegramDownload() {
   const t = current();
   if (!t) return;
   closeDownloadModal();
 
-  const code = encodeTelegramTrackQuery(t.artist, t.title);
+  const code = telegramQuery(t.artist, t.title);
   const deepLink = `https://t.me/PR1ZRAKWORK_BOT?start=${code}`;
   if (tg?.openTelegramLink) {
     tg.openTelegramLink(deepLink);
@@ -1907,7 +2407,9 @@ async function init() {
   }
 
   const saved = await libraryStore.load();
-  libraryTracks = orderLibrary(saved.tracks, JSON.parse(localStorage.getItem(orderKey) || "[]"));
+  let order;
+  try { order = JSON.parse(localStorage.getItem(orderKey) || "[]"); } catch (_) { order = []; }
+  libraryTracks = orderLibrary(saved.tracks, Array.isArray(order) ? order : []);
   if (saved.error) showToast("Облако недоступно. Загружена копия с устройства.", 4000);
   // Preserve the previous player's locally saved catalog favorites on upgrade.
   try {
@@ -1929,11 +2431,10 @@ async function init() {
 
   waveInitialized = true;
   await select("wave");
-  // Фоновая предзагрузка первых буферов аудио в Web Audio для мгновенного старта
-  SEED_CATALOG.slice(0, 4).forEach(t => loadAudioBuffer(t.audio_url).catch(() => {}));
 }
 
 window.addEventListener("hashchange", async () => {
+  el("appearance-panel").open = false;
   await importLaunchTracks();
   if (list === "favorites" || list === "wave") await select(list);
   else render();

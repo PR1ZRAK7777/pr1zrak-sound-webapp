@@ -2,19 +2,34 @@
 <html lang="ru">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
   <meta http-equiv="Pragma" content="no-cache">
   <meta http-equiv="Expires" content="0">
+  <meta name="referrer" content="no-referrer">
   <meta name="player-api" content="">
   <title>ПРИЗРАК — Музыкальный плеер</title>
-  <link rel="stylesheet" href="./style.css?v=31">
+  <link rel="stylesheet" href="./style.css?v=35">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
 </head>
 <body class="access-locked">
 <div id="cover-backdrop" aria-hidden="true"></div>
 <main inert>
   <header class="app-header">
+    <div class="brand"><svg width="25" height="22" viewBox="0 0 25 22" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M2 9v4m5-8v12m5-15v18m5-14v10m5-7v4"/></svg> PR1ZRAK <span>SOUND</span></div>
+    <button id="sleep" aria-label="Таймер сна" title="Таймер сна" aria-haspopup="dialog">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M20.7 14A9 9 0 0 1 10 3.3 9 9 0 1 0 20.7 14Z"/><path d="m17 3 1 3 3 1-3 1-1 3-1-3-3-1 3-1Z"/></svg>
+      <span id="sleep-left"></span>
+    </button>
+    <dialog id="timer" aria-labelledby="timer-heading">
+      <form method="dialog"><h2 id="timer-heading">Таймер сна</h2>
+        <p>Когда поставить музыку на паузу?</p>
+        <div><button value="15">15 мин</button><button value="30">30 мин</button><button value="60">1 час</button></div>
+        <button value="end">В конце трека</button>
+        <button value="off" hidden>Выключить таймер</button>
+        <button value="cancel" autofocus>Закрыть</button>
+      </form>
+    </dialog>
 
     <nav aria-label="Плейлисты">
       <button data-list="wave" aria-pressed="true">Волна</button>
@@ -33,7 +48,7 @@
       <input id="volume" type="range" min="0" max="100" value="100" aria-label="Громкость">
     </div>
     <details class="appearance" id="appearance-panel">
-      <summary>✦ Оформление</summary>
+      <summary aria-label="Оформление" title="Оформление"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M10 3 12.5 10 19 12.5 12.5 15 10 22 7.5 15 1 12.5 7.5 10Z M19 2v6M16 5h6"/></svg></summary>
       <div class="appearance-options">
         <label>Цвет ауры<select id="aura-color" aria-label="Цвет ауры">
           <option value="white">Белый</option><option value="purple">Фиолетовый</option>
@@ -42,6 +57,13 @@
         </select></label>
         <label>Фон<select id="player-background" aria-label="Фон"><option value="black">Чёрный</option><option value="cover">Размытая обложка</option></select></label>
         <label>Интенсивность<select id="aura-intensity" aria-label="Интенсивность"><option value="bright">Яркая</option><option value="calm">Спокойная</option></select></label>
+        <label>Звук<select id="sound-mode" aria-label="Звук">
+          <option value="studio">Студия (чистый)</option>
+          <option value="bass">Бас+</option>
+          <option value="night">Ночной</option>
+          <option value="vocal">Вокал</option>
+          <option value="club">Клуб 3D</option>
+        </select></label>
         <button id="appearance-reset" type="button">Сбросить оформление</button>
         <p>Сохраняется на этом устройстве. Аура реагирует на громкость и басы.</p>
       </div>
@@ -49,14 +71,37 @@
   </header>
 
   <section class="art">
-    <div class="aura-container" id="aura-wrapper" title="Нажмите для воспроизведения/паузы">
+    <div class="orbit" aria-hidden="true"></div>
+    <div class="aura-container" id="aura-wrapper" role="button" tabindex="0" aria-label="Воспроизвести" title="Нажмите для воспроизведения/паузы">
       <canvas id="aura-canvas" width="340" height="340" aria-label="Аура трека"></canvas>
+      <div class="disc" aria-hidden="true">
+        <svg viewBox="0 0 64 64" fill="none" stroke="white" stroke-width="4" stroke-linecap="round">
+          <path d="M10 29v6m9-14v22m9-32v42m9-34v26m9-21v16m9-12v8"/>
+        </svg>
+        <img id="disc-cover" alt="" hidden>
+      </div>
     </div>
   </section>
 
+  <section class="now-playing">
+    <button id="like" aria-label="В избранное" title="В избранное" aria-pressed="false">
+      <span id="like-icon">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/>
+        </svg>
+      </span>
+    </button>
+    <button id="download-tg" aria-label="Скачать трек" title="Скачать трек на устройство">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+        <polyline points="7 10 12 15 17 10"/>
+        <line x1="12" y1="15" x2="12" y2="3"/>
+      </svg>
+    </button>
   <h1 id="title">Загрузка музыки…</h1>
   <p id="artist">ПРИЗРАК</p>
-  <p id="status" role="status">Студийный звук • 320 kbps</p>
+  <p id="status" role="status"></p>
+  </section>
   <audio id="audio" preload="auto" playsinline></audio>
 
   <div class="seek-container">
@@ -64,7 +109,7 @@
       <output id="time">0:00</output>
       <output id="time-total">0:00</output>
     </div>
-    <input id="seek" type="range" min="0" max="100" value="0" aria-label="Позиция">
+    <input id="seek" type="range" min="0" max="100" value="0" step="0.1" aria-label="Позиция">
   </div>
 
 
@@ -101,26 +146,15 @@
         </svg>
       </span>
     </button>
-    <button id="like" aria-label="В избранное" title="В избранное" aria-pressed="false">
-      <span id="like-icon">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/>
-        </svg>
-      </span>
-    </button>
-    <button id="download-tg" aria-label="Скачать трек" title="Скачать трек на устройство">
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-        <polyline points="7 10 12 15 17 10"/>
-        <line x1="12" y1="15" x2="12" y2="3"/>
-      </svg>
-    </button>
   </div>
 
     <div class="search-bar">
-      <input id="search-input" type="search" placeholder="Найти трек или артиста..." autocomplete="off">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+      <input maxlength="180" aria-label="Поиск трека или артиста" enterkeyhint="search" id="search-input" type="search" placeholder="Трек или артист" autocomplete="off">
       <button id="search-btn">Искать</button>
     </div>
+  <div id="search-history" class="search-history" hidden aria-label="Недавние запросы"></div>
+  <div id="matches" aria-label="Быстрый поиск" hidden></div>
   <section id="wave-locked" class="wave-locked" hidden aria-live="polite">
     <span class="wave-lock-symbol" aria-hidden="true">◌</span>
     <h2>Волна узнаёт ваш вкус</h2>
@@ -176,8 +210,8 @@
             <polygon points="22 2 15 22 11 13 2 9 22 2"/>
           </svg>
           <div class="modal-btn-content">
-            <span class="btn-main">Получить в 320 kbps в Telegram</span>
-            <span class="btn-sub">Полная студийная версия через бота</span>
+            <span class="btn-main">Найти в Telegram</span>
+            <span class="btn-sub">Поиск полной версии через бота</span>
           </div>
         </button>
       </div>
@@ -196,6 +230,6 @@
     <a class="access-return" href="https://t.me/PR1ZRAKWORK_BOT">Вернуться в бот</a>
   </div>
 </section>
-<script type="module" src="./app.js?v=31"></script>
+<script type="module" src="./app.js?v=35"></script>
 </body>
 </html>
